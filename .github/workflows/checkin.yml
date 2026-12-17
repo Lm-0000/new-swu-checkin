@@ -1,34 +1,72 @@
-name: SWU Daily Checkin
+name: SWU 自动打卡
+
+# 说明：
+#   * GitHub 的 schedule 一律按 UTC 计算，北京时间 21:xx = UTC 13:xx；
+#   * 定时任务可能延迟（高峰期常见 10-40 分钟），所以排了 3 个时间点，
+#     脚本本身是幂等的：发现「已签到」会直接返回成功；
+#   * 建议再配一个外部定时器（见 README）通过 workflow_dispatch 触发，
+#     既绕开延迟，也能避免仓库 60 天无提交被暂停 schedule。
 
 on:
+  schedule:
+    - cron: '10 13 * * *'   # 21:10 北京
+    - cron: '40 13 * * *'   # 21:40 北京（备份）
+    - cron: '10 14 * * *'   # 22:10 北京（备份）
   workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: swu-checkin
+  cancel-in-progress: false
 
 jobs:
   checkin:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     env:
-      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+      TZ: Asia/Shanghai
+      PYTHONUNBUFFERED: "1"
+      PYTHONIOENCODING: utf-8
+
     steps:
-      - name: Checkout repository
+      - name: 拉取代码
         uses: actions/checkout@v4
 
-      - name: Setup Chrome
-        id: setup-chrome
-        uses: browser-actions/setup-chrome@v1
-        with:
-          chrome-version: '115'
-
-      - name: Set up Python
+      - name: 准备 Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+          cache: pip
 
-      - name: Install dependencies
-        run: pip install -r requirements.txt
-
-      - name: Run checkin script
+      - name: 安装依赖
         env:
+          SWU_PLATFORM_PASSWORD: ${{ secrets.SWU_PLATFORM_PASSWORD }}
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          # 只有配置了平台本地密码，才需要 OCR / RSA 依赖
+          if [ -n "$SWU_PLATFORM_PASSWORD" ]; then
+            pip install -r requirements-login.txt
+          fi
+
+      - name: 离线自检
+        run: python -m unittest discover -s tests -v
+
+      - name: 执行打卡
+        env:
+          SWU_TOKEN: ${{ secrets.SWU_TOKEN }}
           SWU_USERNAME: ${{ secrets.SWU_USERNAME }}
-          SWU_PASSWORD: ${{ secrets.SWU_PASSWORD }}
-          CHROME_PATH: ${{ steps.setup-chrome.outputs.chrome-path }}
-        run: python swu_auto_checkin.py
+          SWU_PLATFORM_PASSWORD: ${{ secrets.SWU_PLATFORM_PASSWORD }}
+          SWU_CHECKIN_WINDOW: ${{ vars.SWU_CHECKIN_WINDOW }}
+          SWU_STRICT_WINDOW: ${{ vars.SWU_STRICT_WINDOW }}
+          # 配了 GH_PAT 时，自动登录拿到的新 token 会写回 Secret SWU_TOKEN
+          GH_PAT: ${{ secrets.GH_PAT }}
+          GH_REPO: ${{ github.repository }}
+        run: python main.py
+
+      - name: 汇总
+        if: always()
+        run: |
+          echo "运行结果已写入本次任务的 Summary 页面。" >> "$GITHUB_STEP_SUMMARY"

@@ -1,19 +1,31 @@
-# Python
+# ===== Python =====
 __pycache__/
-*.pyc
-*.pyo
-.venv/
-env/
+*.py[cod]
 *.egg-info/
+.venv/
+venv/
+venv312/
+env/
+.pytest_cache/
 
-# IDE
+# ===== 凭据：绝对不能提交 =====
+.swu_token
+token.txt
+*.token
+env.sh
+.env
+.env.*
+browser_profile/
+.browser_profile/
+chrome_user_data/
+*.png.bak
+
+# 验证码临时图片
+images/
+
+# ===== 编辑器 / 系统 =====
 .idea/
 .vscode/
 *.swp
-
-# 项目临时文件
-images/
-
-# 系统文件
 .DS_Store
 Thumbs.db
