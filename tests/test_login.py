@@ -135,23 +135,68 @@ class TestResolveToken(unittest.TestCase):
         self.assertIn("参数", source)
         self.assertEqual(v.call_args[0][0], "ABC")
 
-    def test_falls_back_to_platform_login(self):
+    def test_falls_back_to_cas_browser_login(self):
         with mock.patch.object(swu_login, "validate_token", return_value=None), \
-             mock.patch.object(swu_login, "login_with_password",
-                               return_value="NEWTOKEN") as lp, \
+             mock.patch.object(swu_login, "login_with_cas_browser",
+                               return_value="NEWTOKEN") as lb, \
              mock.patch.object(swu_login, "write_cached_token") as w:
             token, source = swu_login.resolve_token(
-                explicit="OLD", username="u", password="p",
+                explicit="OLD", username="u", password="cas-pass",
                 cache_path="__nope__")
         self.assertEqual(token, "NEWTOKEN")
-        self.assertIn("平台", source)
-        lp.assert_called_once()
+        self.assertIn("统一认证", source)
+        lb.assert_called_once_with("u", "cas-pass")
         w.assert_called_once()
+
+    def test_platform_login_only_with_platform_password(self):
+        with mock.patch.object(swu_login, "validate_token", return_value=None), \
+             mock.patch.object(swu_login, "login_with_cas_browser") as lb, \
+             mock.patch.object(swu_login, "login_with_password",
+                               return_value="PLAT") as lp, \
+             mock.patch.object(swu_login, "write_cached_token"):
+            token, source = swu_login.resolve_token(
+                username="u", platform_password="pp",
+                allow_browser_login=False, cache_path="__nope__")
+        self.assertEqual(token, "PLAT")
+        self.assertIn("平台", source)
+        lb.assert_not_called()
+        lp.assert_called_once_with("u", "pp")
 
     def test_raises_when_nothing_works(self):
         with mock.patch.object(swu_login, "validate_token", return_value=None):
             with self.assertRaises(swu_login.LoginUnavailable):
                 swu_login.resolve_token(explicit="", cache_path="__nope__")
+
+
+class TestBrowserLoginHelpers(unittest.TestCase):
+    def test_pick_ticket_from_hash(self):
+        url = ("https://of.swu.edu.cn/#/casLogin?from=%2FappCenter"
+               "&ticket=ST-123-abc-xyz")
+        self.assertEqual(swu_login._pick_ticket(url), "ST-123-abc-xyz")
+
+    def test_pick_ticket_from_query(self):
+        url = "https://of.swu.edu.cn/cas/login?service=x&ticket=ST-9-zz"
+        self.assertEqual(swu_login._pick_ticket(url), "ST-9-zz")
+
+    def test_pick_ticket_ignores_other_hosts(self):
+        self.assertEqual(swu_login._pick_ticket(
+            "https://uaaap.swu.edu.cn/cas/oauth2.0/callbackAuthorize?ticket=ST-1"), "")
+        self.assertEqual(swu_login._pick_ticket(
+            "https://of.swu.edu.cn/#/casLogin?code=CD-1"), "")
+
+    def test_build_login_payload(self):
+        payload = swu_login._build_login_payload("U", "P", "GOTO", "1234")
+        self.assertEqual(payload["IDToken1"], "U")
+        self.assertEqual(payload["IDToken2"], "P")
+        self.assertEqual(payload["goto"], "GOTO")
+        self.assertEqual(payload["validateCode"], "1234")
+        self.assertEqual(payload["encoded"], "true")
+        self.assertIn("sunQueryParamsString", payload)
+
+    def test_login_page_hint(self):
+        self.assertEqual(swu_login._login_page_hint("密码错误，请重试"), "密码错误")
+        self.assertEqual(swu_login._login_page_hint("验证码不正确"), "验证码不正确")
+        self.assertEqual(swu_login._login_page_hint("正常页面"), "")
 
 
 if __name__ == "__main__":

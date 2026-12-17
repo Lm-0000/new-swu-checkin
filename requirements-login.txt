@@ -1,4 +1,5 @@
-# 可选：用「平台本地账号密码」自动登录时才需要（纯 HTTP，无浏览器）
-# 配置了 Secret SWU_PLATFORM_PASSWORD 时，工作流会自动安装这些依赖。
+# 自动登录依赖（有 SWU_USERNAME + SWU_PASSWORD 时的主路径）
+playwright>=1.40
 ddddocr>=1.4.11
+# 只在用「平台本地密码」登录时才需要
 pycryptodome>=3.20

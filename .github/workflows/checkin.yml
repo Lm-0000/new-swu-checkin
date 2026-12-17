@@ -41,15 +41,12 @@ jobs:
           cache: pip
 
       - name: 安装依赖
-        env:
-          SWU_PLATFORM_PASSWORD: ${{ secrets.SWU_PLATFORM_PASSWORD }}
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
-          # 只有配置了平台本地密码，才需要 OCR / RSA 依赖
-          if [ -n "$SWU_PLATFORM_PASSWORD" ]; then
-            pip install -r requirements-login.txt
-          fi
+          pip install -r requirements.txt -r requirements-login.txt
+
+      - name: 安装 Chromium（统一认证自动登录用）
+        run: python -m playwright install --with-deps chromium
 
       - name: 离线自检
         run: python -m unittest discover -s tests -v
@@ -58,6 +55,7 @@ jobs:
         env:
           SWU_TOKEN: ${{ secrets.SWU_TOKEN }}
           SWU_USERNAME: ${{ secrets.SWU_USERNAME }}
+          SWU_PASSWORD: ${{ secrets.SWU_PASSWORD }}
           SWU_PLATFORM_PASSWORD: ${{ secrets.SWU_PLATFORM_PASSWORD }}
           SWU_CHECKIN_WINDOW: ${{ vars.SWU_CHECKIN_WINDOW }}
           SWU_STRICT_WINDOW: ${{ vars.SWU_STRICT_WINDOW }}

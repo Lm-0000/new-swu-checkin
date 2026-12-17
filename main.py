@@ -113,12 +113,16 @@ def emit(result, *, as_json: bool, extra: dict | None = None) -> None:
 # ============================== 主流程 ==============================
 def run(args: argparse.Namespace) -> int:
     username = (os.environ.get("SWU_USERNAME") or "").strip()
+    cas_password = (os.environ.get("SWU_PASSWORD") or "").strip()
     platform_password = (os.environ.get("SWU_PLATFORM_PASSWORD") or "").strip()
     window = parse_window(os.environ.get("SWU_CHECKIN_WINDOW"))
     as_json = bool(args.json)
     strict_window = args.strict_window or os.environ.get(
         "SWU_STRICT_WINDOW", ""
     ).lower() in ("1", "true", "yes")
+    browser_login = not args.no_browser_login and os.environ.get(
+        "SWU_AUTO_LOGIN", "1"
+    ).lower() not in ("0", "false", "no")
 
     tz = get_tz(os.environ.get("SWU_TZ", "Asia/Shanghai"))
     now = now_local(tz)
@@ -134,7 +138,9 @@ def run(args: argparse.Namespace) -> int:
         token, source = resolve_token(
             explicit=args.token or "",
             username=username,
-            password=platform_password,
+            password=cas_password,
+            platform_password=platform_password,
+            allow_browser_login=browser_login,
             allow_platform_login=not args.no_platform_login,
         )
     except LoginUnavailable as exc:
@@ -144,7 +150,8 @@ def run(args: argparse.Namespace) -> int:
             "",
             f"{exc}",
             "",
-            "> 在本地运行 `python tools/local_login.py --update-secret` 可刷新 token。",
+            "> 检查 Secrets：`SWU_USERNAME` + `SWU_PASSWORD`（统一认证）可用于全自动登录；",
+            "> 或在本地运行 `python tools/local_login.py --update-secret` 刷新 token。",
         ])
         if as_json:
             print(json.dumps({"ok": False, "status": "config_error",
@@ -162,7 +169,7 @@ def run(args: argparse.Namespace) -> int:
         return EXIT_CONFIG
 
     log.info("token 来源：%s，值：%s", source, mask_token(token))
-    if source == "平台账号自动登录":
+    if source in ("统一认证自动登录", "平台账号自动登录"):
         sync_target = token
 
     # ---------- 2. 客户端 ----------
@@ -281,6 +288,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="提交后不回查任务状态")
     p.add_argument("--no-platform-login", action="store_true",
                    help="禁止使用平台账号密码自动登录")
+    p.add_argument("--no-browser-login", action="store_true",
+                   help="禁止使用浏览器走统一认证自动登录（SWU_AUTO_LOGIN=0 同效）")
     p.add_argument("--strict-window", action="store_true",
                    help="不在签到窗口内则直接跳过（默认仅告警）")
     p.add_argument("--json", action="store_true", help="以 JSON 输出结果")

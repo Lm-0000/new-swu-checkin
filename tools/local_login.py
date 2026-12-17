@@ -13,13 +13,16 @@
     # 1) 首次（会弹出浏览器，登录完自动收工）
     python tools/local_login.py
 
-    # 2) 登录后自动更新仓库 Secret（需要 GH_PAT）
+    # 2) 自动登录（用环境变量里的 SWU_USERNAME / SWU_PASSWORD）
+    python tools/local_login.py --auto
+
+    # 3) 登录后自动更新仓库 Secret（需要 GH_PAT）
     python tools/local_login.py --update-secret --repo 用户名/仓库名
 
-    # 3) 已经有 token（比如从 F12 复制），直接保存
+    # 4) 已经有 token（比如从 F12 复制），直接保存
     python tools/local_login.py --token xxxxxxxxxxxxxxxx
 
-    # 4) 不想弹窗，只是看看现在还能不能用
+    # 5) 不想弹窗，只是看看现在还能不能用
     python tools/local_login.py --check
 
 依赖：
@@ -41,6 +44,9 @@ import logging
 from swu_login import (
     CAS_ENTRY_URL,
     TOKEN_FILE,
+    LoginError,
+    LoginUnavailable,
+    login_with_cas_browser,
     maybe_sync_secret,
     update_github_secret,
     validate_token,
@@ -151,6 +157,12 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="本地获取 SWU token")
     parser.add_argument("--token", default="", help="直接保存给定的 token")
     parser.add_argument("--check", action="store_true", help="只校验当前缓存的 token")
+    parser.add_argument("--auto", action="store_true",
+                        help="用 SWU_USERNAME/SWU_PASSWORD 自动登录（无需人工）")
+    parser.add_argument("--manual", action="store_true",
+                        help="强制打开浏览器人工登录")
+    parser.add_argument("--headless", action="store_true",
+                        help="自动登录时使用无头浏览器（默认有头，成功率更高）")
     parser.add_argument("--timeout", type=int, default=600, help="等待登录的秒数")
     parser.add_argument("--update-secret", action="store_true",
                         help="把 token 写回 GitHub Secret（需 --pat 或 GH_PAT）")
@@ -177,7 +189,24 @@ def main(argv: list[str] | None = None) -> int:
 
     token = (args.token or "").strip()
     if not token:
-        token = capture_with_browser(args.timeout)
+        user = (os.environ.get("SWU_USERNAME") or "").strip()
+        pwd = (os.environ.get("SWU_PASSWORD") or "").strip()
+        want_auto = args.auto or (bool(user and pwd) and not args.manual)
+        if want_auto and user and pwd:
+            try:
+                token = login_with_cas_browser(user, pwd, headless=args.headless)
+                log.info("自动登录成功")
+            except LoginUnavailable as exc:
+                log.error("无法自动登录：%s", exc)
+            except LoginError as exc:
+                log.error("自动登录失败：%s", exc)
+                if args.auto:
+                    return 1
+        elif args.auto:
+            log.error("--auto 需要环境变量 SWU_USERNAME / SWU_PASSWORD")
+            return 1
+        if not token and not args.auto:
+            token = capture_with_browser(args.timeout)
     if not token:
         log.error("没有获取到 token")
         return 1

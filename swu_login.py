@@ -28,15 +28,20 @@ import json
 import logging
 import os
 import time
+import urllib.parse
 from typing import Optional
 
 import requests
+
+from swu_des import encrypt
 
 log = logging.getLogger("swu")
 
 PLATFORM_BASE = "https://of.swu.edu.cn/gateway"
 CAPTCHA_PATH = "/fighter-middle/api/captcha"
 LOGIN_PATH = "/fighter-middle/api/login"
+EXCHANGE_PATH = "/fighter-middle/api/integrate/uaap/cas/exchange-token"
+IDM_LOGIN_URL = "https://idm.swu.edu.cn/am/UI/Login"
 
 # 统一认证入口（浏览器打开它，登录成功后会带着 token 回到门户）
 CAS_ENTRY_URL = (
@@ -48,6 +53,14 @@ CAS_ENTRY_URL = (
 )
 # 门户首页，用于读取 localStorage 里的 access_token
 PORTAL_URL = "https://of.swu.edu.cn/"
+
+# 反检测参数：缺了 --disable-blink-features，瑞数会把页面/表单请求打成 HTTP 400
+BROWSER_ARGS = [
+    "--disable-blink-features=AutomationControlled",
+    "--no-sandbox",
+    "--disable-dev-shm-usage",
+    "--disable-gpu",
+]
 USER_PATH = "/fighter-middle/api/auth/user?appType=fighter-portal"
 
 # 门户前端 js/app.*.js 里 $encryption 用的 RSA 公钥（PKCS#1 v1.5 + Base64）
@@ -232,6 +245,247 @@ def login_with_password(
     raise LoginError(f"平台账号登录失败（验证码多次未通过）：{last_msg}")
 
 
+# ============================== 统一认证自动登录（浏览器 + HTTP 混合） ==============================
+#
+# 为什么是"混合"：
+#   瑞数会拦截浏览器里对 /am/UI/Login 的表单提交（返回 HTTP 400），
+#   但只要页面正常加载，它已经帮我们把 Cookie 和当次的 DES 密钥（#random）准备好了。
+#   于是：浏览器只负责"打开登录页、拿密钥/验证码/Cookie"，
+#   真正的登录 POST 和后续 CAS 回调链交给 requests —— 实测可以稳定拿到 token。
+
+
+def _pick_ticket(url: str) -> str:
+    """从回调 URL 的 query 或 hash 中取出 ST 票据。"""
+    parsed = urllib.parse.urlparse(url)
+    if "of.swu.edu.cn" not in parsed.netloc:
+        return ""
+    for part in (parsed.fragment, parsed.query):
+        if not part:
+            continue
+        qs = part.split("?", 1)[-1]
+        values = urllib.parse.parse_qs(qs).get("ticket") or []
+        if values:
+            return urllib.parse.unquote(values[0])
+    return ""
+
+
+def _build_login_payload(enc_user: str, enc_pass: str, goto: str,
+                         code: str) -> dict:
+    """构造 idm 登录表单的 POST 字段（与页面 form[name=Login] 一致）。"""
+    return {
+        "IDToken1": enc_user,
+        "IDToken2": enc_pass,
+        "IDToken3": "",
+        "goto": goto,
+        "gotoOnFail": "",
+        "sunQueryParamsString": "cmVhbG09LyZzZXJ2aWNlPWluaXRTZXJ2aWNlJg==",
+        "encoded": "true",
+        "gx_charset": "UTF-8",
+        "validateCode": code,
+    }
+
+
+def _login_page_hint(html: str) -> str:
+    for kw in ("密码错误", "用户名或密码", "账号或密码", "锁定", "冻结",
+               "验证码不正确", "验证码错误", "验证码输入不正确"):
+        if kw in html:
+            return kw
+    return ""
+
+
+def _open_login_page(headless: bool, timeout_ms: int) -> dict:
+    """
+    打开统一认证页并跳到 idm 账号密码登录页，收集：
+    DES 密钥、goto、验证码图片、Cookie、UA。
+    浏览器用完立即关闭，后续请求全部走 requests。
+    """
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError as exc:  # pragma: no cover
+        raise LoginUnavailable(
+            "缺少 playwright，无法自动登录；"
+            "请 pip install playwright && python -m playwright install chromium"
+        ) from exc
+
+    with sync_playwright() as p:
+        try:
+            browser = p.chromium.launch(
+                headless=headless,
+                ignore_default_args=["--enable-automation"],
+                args=BROWSER_ARGS,
+            )
+        except Exception as exc:  # 浏览器未安装等
+            raise LoginUnavailable(f"浏览器启动失败：{exc}") from exc
+        try:
+            ctx = browser.new_context(
+                locale="zh-CN",
+                viewport={"width": 1280, "height": 900},
+                user_agent=DEFAULT_UA,
+            )
+            page = ctx.new_page()
+            page.goto(CAS_ENTRY_URL, wait_until="domcontentloaded",
+                      timeout=timeout_ms)
+            # uaaap 首页的"统一认证登录"按钮 → 跳 idm
+            for selector in ("div.loginMethd", "img[src*='unified_button']"):
+                locator = page.locator(selector).first
+                if locator.count():
+                    locator.click()
+                    break
+            page.wait_for_selector("#loginName", timeout=timeout_ms)
+            captcha = page.locator("#kaptchaImage").first
+            captcha.wait_for(state="visible", timeout=15000)
+            return {
+                "random": page.eval_on_selector("#random", "el => el.value"),
+                "goto": page.eval_on_selector(
+                    "form[name=Login] input[name=goto]", "el => el.value"),
+                "captcha": captcha.screenshot(),
+                "cookies": {c["name"]: c["value"] for c in ctx.cookies()},
+                "user_agent": page.evaluate("navigator.userAgent"),
+            }
+        finally:
+            try:
+                browser.close()
+            except Exception:
+                pass
+
+
+def _follow_to_ticket(session: requests.Session, location: str,
+                      max_hops: int = 14) -> str:
+    """跟着 CAS 回调链走，直到拿到门户的 ST 票据。"""
+    url = location
+    for _ in range(max_hops):
+        resp = session.get(url, timeout=(5, 30), allow_redirects=False,
+                           headers={"Referer": "https://of.swu.edu.cn/"})
+        ticket = _pick_ticket(url)
+        if ticket:
+            return ticket
+        loc = resp.headers.get("Location")
+        if resp.status_code not in (301, 302, 303, 307) or not loc:
+            return ""
+        url = urllib.parse.urljoin(resp.url, loc)
+    return ""
+
+
+def _exchange_ticket(session: requests.Session, ticket: str) -> str:
+    resp = session.get(
+        PLATFORM_BASE + EXCHANGE_PATH,
+        params={"token": ticket, "remember": "true"},
+        headers={"Referer": "https://of.swu.edu.cn/"},
+        timeout=(5, 30),
+    )
+    try:
+        data = resp.json()
+    except ValueError as exc:
+        raise LoginError(f"换 token 接口返回非 JSON：{resp.text[:120]}") from exc
+    token = data.get("data")
+    if data.get("code") != 200 or not token:
+        raise LoginError(f"换 token 失败：{data.get('msg') or data}")
+    return str(token)
+
+
+def login_with_cas_browser(
+    username: str,
+    password: str,
+    *,
+    headless: bool = True,
+    max_attempts: int = 3,
+    timeout_ms: int = 60000,
+) -> str:
+    """
+    用统一认证账号密码自动换取 token。
+
+    每次尝试：开一次浏览器 → 取随机密钥/验证码/Cookie → 关浏览器
+              → requests POST 登录 → 跟 CAS 回调 → exchange-token。
+    验证码识别错误会换一张重试；密码错误则立刻停止（避免累计错误次数）。
+    """
+    if not username or not password:
+        raise LoginUnavailable("缺少统一认证账号或密码")
+    ocr = _require_ocr()
+    last_error = ""
+
+    for attempt in range(1, max_attempts + 1):
+        log.info("统一认证自动登录：第 %d/%d 次尝试", attempt, max_attempts)
+        try:
+            page_data = _open_login_page(headless, timeout_ms)
+        except LoginUnavailable:
+            raise
+        except Exception as exc:
+            last_error = f"打开登录页失败：{exc}"
+            log.warning(last_error)
+            continue
+
+        code = (ocr.classification(page_data["captcha"]) or "").strip()
+        if not code:
+            last_error = "验证码识别结果为空"
+            log.warning(last_error)
+            continue
+
+        session = new_session()
+        session.cookies.update(page_data["cookies"])
+        session.headers.update({
+            "User-Agent": page_data["user_agent"],
+            "Origin": "https://idm.swu.edu.cn",
+            "Referer": IDM_LOGIN_URL,
+        })
+        payload = _build_login_payload(
+            encrypt(username, page_data["random"]),
+            encrypt(password, page_data["random"]),
+            page_data["goto"],
+            code,
+        )
+        try:
+            resp = session.post(IDM_LOGIN_URL, data=payload,
+                                timeout=(5, 30), allow_redirects=False)
+        except requests.RequestException as exc:
+            last_error = f"登录请求异常：{exc}"
+            log.warning(last_error)
+            continue
+
+        if resp.status_code == 200:
+            hint = _login_page_hint(resp.text)
+            if hint and ("密码" in hint or "锁定" in hint or "冻结" in hint):
+                raise LoginError(
+                    f"统一认证登录失败：{hint}。请检查 SWU_USERNAME / SWU_PASSWORD；"
+                    "不要反复重试，以免账号被锁定。"
+                )
+            last_error = f"登录被拒绝（服务端提示：{hint or '无'}）"
+            log.warning("验证码可能识别错误（%s），换一张重试", hint or "无提示")
+            continue
+        if resp.status_code != 302:
+            last_error = f"登录接口返回 HTTP {resp.status_code}"
+            log.warning(last_error)
+            continue
+
+        location = resp.headers.get("Location") or ""
+        if not location:
+            last_error = "登录成功但响应缺少跳转地址"
+            continue
+        try:
+            ticket = _follow_to_ticket(
+                session, urllib.parse.urljoin(resp.url, location))
+            if not ticket:
+                last_error = "CAS 回调链路未返回票据"
+                log.warning(last_error)
+                continue
+            token = _exchange_ticket(session, ticket)
+        except LoginError as exc:
+            last_error = str(exc)
+            log.warning(last_error)
+            continue
+        except requests.RequestException as exc:
+            last_error = f"CAS 回调请求异常：{exc}"
+            log.warning(last_error)
+            continue
+
+        if validate_token(token):
+            log.info("统一认证自动登录成功")
+            return token
+        last_error = "换到的 token 校验不通过"
+        log.warning(last_error)
+
+    raise LoginError(f"统一认证自动登录失败（已尝试 {max_attempts} 次）：{last_error}")
+
+
 # ============================== token 解析 ==============================
 def read_cached_token(path: str = TOKEN_FILE) -> str:
     try:
@@ -259,12 +513,19 @@ def resolve_token(
     explicit: str = "",
     username: str = "",
     password: str = "",
+    platform_password: str = "",
+    allow_browser_login: bool = True,
     allow_platform_login: bool = True,
     cache_path: str = TOKEN_FILE,
 ) -> tuple[str, str]:
     """
-    返回 (token, 来源)。失败抛 LoginError。
-    token 为空字符串表示需要人工获取。
+    返回 (token, 来源)，按优先级尝试：
+      1. 显式传入的 token（命令行）
+      2. 环境变量 SWU_TOKEN
+      3. 本地缓存（.swu_token）
+      4. 统一认证自动登录（SWU_USERNAME + SWU_PASSWORD，需要 playwright）
+      5. 平台本地账号登录（SWU_PLATFORM_PASSWORD，可选）
+    失败抛 LoginError。
     """
     candidates: list[tuple[str, str]] = []
     explicit = (explicit or "").strip()
@@ -284,20 +545,26 @@ def resolve_token(
             return token, source
         log.warning("%s 中的 token 已失效", source)
 
-    if allow_platform_login and username and password:
+    # 统一认证自动登录：最通用的方式（学号 + CAS 密码）
+    if allow_browser_login and username and password:
+        log.info("token 不可用，尝试统一认证自动登录……")
+        token = login_with_cas_browser(username, password)
+        write_cached_token(token, cache_path)
+        return token, "统一认证自动登录"
+
+    # 平台本地账号：要求门户里单独设置过密码，部分同学可用
+    if allow_platform_login and username and platform_password:
         log.info("尝试平台本地账号自动登录……")
-        token = login_with_password(username, password)
+        token = login_with_password(username, platform_password)
         write_cached_token(token, cache_path)
         return token, "平台账号自动登录"
 
-    if not (username and password) and allow_platform_login:
-        raise LoginUnavailable(
-            "没有可用的 token，且未配置平台账号密码。\n"
-            "  · 推荐：在本地运行 tools/local_login.py 获取 token，"
-            "写入 GitHub Secret SWU_TOKEN；\n"
-            "  · 或：设置 SWU_PLATFORM_PASSWORD（平台本地密码）后自动登录。"
-        )
-    raise LoginUnavailable("token 已失效且无法自动登录，请更新 SWU_TOKEN")
+    raise LoginUnavailable(
+        "没有可用的 token，也无法自动登录。请任选其一：\n"
+        "  · 配置 SWU_USERNAME + SWU_PASSWORD（统一认证账号密码）实现全自动登录；\n"
+        "  · 配置 SWU_PLATFORM_PASSWORD（门户本地密码）作为备用；\n"
+        "  · 本地运行 python tools/local_login.py 取 token，填入 Secret SWU_TOKEN。"
+    )
 
 
 # ============================== GitHub Secret 自动更新（可选） ==============================
