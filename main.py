@@ -3,20 +3,33 @@
 """
 西南大学自动打卡 —— 程序入口
 
-典型用法：
-    # GitHub Actions（token 已放在 Secret 里）
-    SWU_TOKEN=xxxx python main.py
+运行结果统一归为 7 类（另有 3 个辅助状态），同时体现在：
+    · 末尾的机器可读行   RESULT=打卡成功 / RESULT_KEY=checkin_success / EXIT_CODE=0
+    · 退出码             （见下表）
+    · GitHub Step Summary
+    · --json 输出的 result / result_key 字段
 
-    # 只检查 token / 今日任务状态，不提交
-    SWU_TOKEN=xxxx python main.py --check-only
+结果分类与退出码：
+    ┌──────────────┬─────────────────┬────────┐
+    │ 分类          │ key             │ 退出码 │
+    ├──────────────┼─────────────────┼────────┤
+    │ 打卡成功      │ checkin_success │ 0      │
+    │ 今日已签到    │ already_checked │ 0      │
+    │ 无打卡任务    │ no_task         │ 0      │
+    │ 登录失败      │ login_failed    │ 20     │
+    │ token获取失败 │ token_fetch_failed │ 21  │
+    │ token无效     │ token_invalid   │ 22     │
+    │ 打卡失败      │ checkin_failed  │ 30     │
+    ├──────────────┼─────────────────┼────────┤
+    │ 演练模式      │ dry_run         │ 0      │ 辅助
+    │ 窗口外跳过    │ skipped         │ 0      │ 辅助
+    │ 状态检查完成  │ checked_only    │ 0      │ 辅助
+    └──────────────┴─────────────────┴────────┘
 
-    # 本地演练（走完整流程但不真正提交）
-    SWU_TOKEN=xxxx python main.py --dry-run
-
-退出码：
-    0  成功 / 今日已签到 / 无任务 / 演练模式 / 窗口外跳过
-    1  打卡失败（接口报错、回查未通过等）
-    2  配置或 token 问题（需要人工处理）
+用法：
+    SWU_TOKEN=xxxx python main.py            # 正常打卡
+    python main.py --check-only              # 只看 token / 今日任务状态
+    python main.py --dry-run                 # 演练，不提交
 """
 
 from __future__ import annotations
@@ -26,10 +39,13 @@ import json
 import logging
 import os
 import sys
+from dataclasses import dataclass
 from datetime import datetime
+from typing import Optional
 
 from swu_api import (
     DEFAULT_WINDOW,
+    CheckinResult,
     SwuClient,
     SwuError,
     TokenInvalid,
@@ -46,11 +62,44 @@ from swu_login import (
     resolve_token,
 )
 
-EXIT_OK = 0
-EXIT_FAILED = 1
-EXIT_CONFIG = 2
-
 log = logging.getLogger("swu")
+
+
+# ============================== 结果分类 ==============================
+@dataclass(frozen=True)
+class Outcome:
+    key: str
+    label: str
+    icon: str
+    code: int
+
+
+# 7 个正式结果
+CHECKIN_SUCCESS = Outcome("checkin_success", "打卡成功", "✅", 0)
+ALREADY_CHECKED = Outcome("already_checked", "今日已签到", "✅", 0)
+NO_TASK = Outcome("no_task", "无打卡任务", "ℹ️", 0)
+LOGIN_FAILED = Outcome("login_failed", "登录失败", "❌", 20)
+TOKEN_FETCH_FAILED = Outcome("token_fetch_failed", "token获取失败", "❌", 21)
+TOKEN_INVALID = Outcome("token_invalid", "token无效", "❌", 22)
+CHECKIN_FAILED = Outcome("checkin_failed", "打卡失败", "❌", 30)
+
+# 辅助状态（只在调试参数下出现）
+DRY_RUN = Outcome("dry_run", "演练模式（未提交）", "🧪", 0)
+SKIPPED = Outcome("skipped", "窗口外跳过", "⏭️", 0)
+CHECKED_ONLY = Outcome("checked_only", "状态检查完成", "ℹ️", 0)
+
+OUTCOMES = {
+    o.key: o for o in (
+        CHECKIN_SUCCESS, ALREADY_CHECKED, NO_TASK, LOGIN_FAILED,
+        TOKEN_FETCH_FAILED, TOKEN_INVALID, CHECKIN_FAILED,
+        DRY_RUN, SKIPPED, CHECKED_ONLY,
+    )
+}
+
+# 兼容旧调用方（原来是 EXIT_OK / EXIT_FAILED / EXIT_CONFIG）
+EXIT_OK = 0
+EXIT_FAILED = CHECKIN_FAILED.code
+EXIT_CONFIG = TOKEN_FETCH_FAILED.code
 
 
 # ============================== 日志 ==============================
@@ -64,7 +113,6 @@ def setup_logging(verbose: bool = False) -> None:
     root.handlers.clear()
     root.addHandler(handler)
     root.setLevel(level)
-    # 第三方库降噪
     logging.getLogger("urllib3").setLevel(logging.WARNING)
 
 
@@ -83,7 +131,7 @@ def check_window(window: tuple[str, str], now: datetime) -> tuple[bool, str]:
     return inside, tip
 
 
-# ============================== 结果输出 ==============================
+# ============================== 输出 ==============================
 def write_step_summary(lines: list[str]) -> None:
     path = os.environ.get("GITHUB_STEP_SUMMARY")
     if not path:
@@ -95,19 +143,52 @@ def write_step_summary(lines: list[str]) -> None:
         log.warning("写入 Step Summary 失败：%s", exc)
 
 
-def emit(result, *, as_json: bool, extra: dict | None = None) -> None:
-    payload = {
-        "status": result.status,
-        "ok": result.ok,
-        "message": result.message,
-        "verified": result.verified,
-        "task": result.task,
-        "time": now_local().isoformat(timespec="seconds"),
-    }
-    if extra:
-        payload.update(extra)
+def finish(
+    outcome: Outcome,
+    detail: str = "",
+    *,
+    as_json: bool = False,
+    summary: bool = True,
+    extra: Optional[dict] = None,
+    result: Optional[CheckinResult] = None,
+) -> int:
+    """
+    统一收尾：打印分类结果、写 Summary、返回退出码。
+    `RESULT=` / `RESULT_KEY=` / `EXIT_CODE=` 三行是给外部程序（如 QQ 通知）解析的。
+    """
+    log.info("运行结果：%s", outcome.label)
+    if detail:
+        log.info("详情：%s", detail)
+
+    print(f"RESULT={outcome.label}")
+    print(f"RESULT_KEY={outcome.key}")
+    print(f"EXIT_CODE={outcome.code}")
+
+    if summary:
+        lines = [
+            f"## {outcome.icon} 西南大学自动打卡：{outcome.label}",
+            "",
+        ]
+        if detail:
+            lines += [f"- 详情：{detail}", ""]
+        write_step_summary(lines)
+
     if as_json:
+        payload = {
+            "ok": outcome in (CHECKIN_SUCCESS, ALREADY_CHECKED, NO_TASK,
+                              DRY_RUN, SKIPPED, CHECKED_ONLY),
+            "result": outcome.label,
+            "result_key": outcome.key,
+            "exit_code": outcome.code,
+            "message": detail,
+            "verified": getattr(result, "verified", None),
+            "task": getattr(result, "task", None) or {},
+            "time": now_local().isoformat(timespec="seconds"),
+        }
+        if extra:
+            payload.update(extra)
         print(json.dumps(payload, ensure_ascii=False))
+    return outcome.code
 
 
 # ============================== 主流程 ==============================
@@ -144,29 +225,12 @@ def run(args: argparse.Namespace) -> int:
             allow_platform_login=not args.no_platform_login,
         )
     except LoginUnavailable as exc:
-        log.error("无法获取 token：%s", exc)
-        write_step_summary([
-            "## ❌ 西南大学自动打卡：无法登录",
-            "",
-            f"{exc}",
-            "",
-            "> 检查 Secrets：`SWU_USERNAME` + `SWU_PASSWORD`（统一认证）可用于全自动登录；",
-            "> 或在本地运行 `python tools/local_login.py --update-secret` 刷新 token。",
-        ])
-        if as_json:
-            print(json.dumps({"ok": False, "status": "config_error",
-                              "message": str(exc)}, ensure_ascii=False))
-        return EXIT_CONFIG
+        return finish(
+            TOKEN_FETCH_FAILED, str(exc), as_json=as_json,
+            summary=True,
+        )
     except LoginError as exc:
-        log.error("自动登录失败：%s", exc)
-        write_step_summary([
-            "## ❌ 西南大学自动打卡：登录失败",
-            "", f"{exc}",
-        ])
-        if as_json:
-            print(json.dumps({"ok": False, "status": "login_failed",
-                              "message": str(exc)}, ensure_ascii=False))
-        return EXIT_CONFIG
+        return finish(LOGIN_FAILED, str(exc), as_json=as_json, summary=True)
 
     log.info("token 来源：%s，值：%s", source, mask_token(token))
     if source in ("统一认证自动登录", "平台账号自动登录"):
@@ -179,13 +243,12 @@ def run(args: argparse.Namespace) -> int:
     try:
         subject = client.user()
     except TokenInvalid as exc:
-        log.error("token 无效：%s", exc)
-        write_step_summary(["## ❌ 西南大学自动打卡：token 失效", "", f"{exc}"])
-        return EXIT_CONFIG
+        return finish(TOKEN_INVALID, str(exc), as_json=as_json, summary=True)
     except SwuError as exc:
-        log.error("校验 token 时接口异常：%s", exc)
-        write_step_summary(["## ❌ 西南大学自动打卡：接口异常", "", f"{exc}"])
-        return EXIT_FAILED
+        return finish(
+            CHECKIN_FAILED, f"校验 token 时接口异常：{exc}",
+            as_json=as_json, summary=True,
+        )
 
     student_id = str(subject.get("username") or "")
     log.info("当前用户：%s", student_id)
@@ -193,23 +256,17 @@ def run(args: argparse.Namespace) -> int:
     if args.check_only:
         try:
             task = client.today_task()
+        except TokenInvalid as exc:
+            return finish(TOKEN_INVALID, str(exc), as_json=as_json)
         except SwuError as exc:
-            log.error("查询今日任务失败：%s", exc)
-            return EXIT_FAILED
-        log.info("今日任务：%s", describe_task(task))
+            return finish(CHECKIN_FAILED, f"查询今日任务失败：{exc}",
+                          as_json=as_json)
         status = (task or {}).get("qdzt") or "无任务"
-        write_step_summary([
-            "## ℹ️ 西南大学自动打卡：状态检查",
-            "",
-            f"- 学号：`{student_id}`",
-            f"- 今日状态：**{status}**",
-            f"- token：有效（来源：{source}）",
-        ])
-        if as_json:
-            print(json.dumps({"ok": True, "status": "checked",
-                              "student_id": student_id, "task": task},
-                             ensure_ascii=False))
-        return EXIT_OK
+        detail = f"学号 {student_id}，今日状态：{status}（{describe_task(task)}）"
+        return finish(CHECKED_ONLY, detail, as_json=as_json,
+                      summary=True, extra={"student_id": student_id,
+                                           "task": task,
+                                           "today_status": status})
 
     # ---------- 4. 窗口检查 ----------
     inside, window_tip = check_window(window, now)
@@ -217,14 +274,8 @@ def run(args: argparse.Namespace) -> int:
         log.warning("%s —— 不在窗口内", window_tip)
         if strict_window:
             log.warning("已启用严格窗口，本次跳过打卡")
-            write_step_summary([
-                "## ⏭️ 西南大学自动打卡：窗口外跳过",
-                "", f"- {window_tip}",
-            ])
-            if as_json:
-                print(json.dumps({"ok": True, "status": "skipped",
-                                  "message": window_tip}, ensure_ascii=False))
-            return EXIT_OK
+            return finish(SKIPPED, window_tip, as_json=as_json,
+                          summary=True, extra={"student_id": student_id})
         log.warning("仍尝试提交（服务器可能拒绝，属正常现象）")
     else:
         log.info("%s —— 在窗口内", window_tip)
@@ -234,43 +285,30 @@ def run(args: argparse.Namespace) -> int:
         result = client.checkin(window=window, dry_run=args.dry_run,
                                 verify=not args.no_verify)
     except TokenInvalid as exc:
-        log.error("打卡过程中 token 失效：%s", exc)
-        write_step_summary(["## ❌ 西南大学自动打卡：token 中途失效", "", f"{exc}"])
-        return EXIT_CONFIG
+        return finish(TOKEN_INVALID, f"打卡过程中 token 失效：{exc}",
+                      as_json=as_json, summary=True,
+                      extra={"student_id": student_id})
     except SwuError as exc:
-        log.error("打卡失败：%s", exc)
-        write_step_summary(["## ❌ 西南大学自动打卡：失败", "", f"{exc}"])
-        return EXIT_FAILED
+        return finish(CHECKIN_FAILED, str(exc), as_json=as_json,
+                      summary=True, extra={"student_id": student_id})
 
-    log.info("%s", result)
-    if not result.ok:
-        write_step_summary([
-            "## ❌ 西南大学自动打卡：失败",
-            "",
-            f"- 学号：`{student_id}`",
-            f"- 原因：{result.message}",
-        ])
-        emit(result, as_json=as_json, extra={"student_id": student_id})
-        return EXIT_FAILED
+    mapped = {
+        "success": CHECKIN_SUCCESS,
+        "already": ALREADY_CHECKED,
+        "no_task": NO_TASK,
+        "dry_run": DRY_RUN,
+        "failed": CHECKIN_FAILED,
+    }.get(result.status, CHECKIN_FAILED)
 
     # 自动登录拿到的新 token 回写 Secret（可选，失败不影响打卡）
-    if sync_target:
+    if mapped in (CHECKIN_SUCCESS, ALREADY_CHECKED) and sync_target:
         maybe_sync_secret(sync_target)
 
-    icon = {"success": "✅", "already": "✅", "no_task": "ℹ️",
-            "dry_run": "🧪"}.get(result.status, "✅")
-    write_step_summary([
-        f"## {icon} 西南大学自动打卡：{result.message}",
-        "",
-        f"- 学号：`{student_id}`",
-        f"- 日期：`{now:%Y-%m-%d %H:%M}`",
-        f"- 状态：`{result.status}`",
-        f"- token 来源：{source}",
-        *([f"- 回查：{'已签到' if result.verified else '未确认'}"]
-          if result.verified is not None else []),
-    ])
-    emit(result, as_json=as_json, extra={"student_id": student_id})
-    return EXIT_OK
+    detail = result.message
+    if result.status == "success" and result.verified is False:
+        detail += "；注意：回查仍显示未签到"
+    return finish(mapped, detail, as_json=as_json, summary=True,
+                  extra={"student_id": student_id}, result=result)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -304,10 +342,10 @@ def main(argv: list[str] | None = None) -> int:
         return run(args)
     except KeyboardInterrupt:
         log.warning("已被手动中断")
-        return EXIT_FAILED
+        return finish(CHECKIN_FAILED, "手动中断", as_json=args.json)
     except Exception as exc:  # 兜底：避免 Actions 里只剩 traceback
         log.exception("未预期的异常：%s", exc)
-        return EXIT_FAILED
+        return finish(CHECKIN_FAILED, f"未预期异常：{exc}", as_json=args.json)
 
 
 if __name__ == "__main__":

@@ -49,7 +49,7 @@
 | `swu_login.py` | token 获取：校验、统一认证自动登录、平台密码登录、Secret 回写 |
 | `swu_des.py` | 登录页 `strEnc` 的 DES 实现（加密学号/密码） |
 | `tools/local_login.py` | 本地拿 token（自动或人工），可顺手写回 Secret |
-| `tests/` | 41 个离线单测（API / 登录 / DES / 入口），不联网 |
+| `tests/` | 50 个离线单测（API / 登录 / DES / 入口），不联网 |
 | `requirements.txt` | 运行依赖（requests + tzdata） |
 | `requirements-login.txt` | 自动登录依赖（playwright / ddddocr / pycryptodome） |
 | `requirements-tools.txt` | 本地工具依赖（playwright / PyNaCl） |
@@ -183,7 +183,33 @@ Schedule: 30 13 * * *   # UTC 13:30 = 北京 21:30
 `SWU_CHECKIN_WINDOW` / `SWU_STRICT_WINDOW` / `SWU_AUTO_LOGIN=0` /
 `SWU_TZ` / `SWU_TOKEN_FILE` / `GH_PAT` / `GH_REPO` / `SWU_SYNC_SECRET=0`。
 
-退出码：`0` 成功/已签到/无任务/演练/跳过，`1` 打卡失败，`2` 配置或登录问题。
+---
+
+## 6.1 运行结果（7 类）
+
+程序结束时会打印三行机器可读结果，方便 QQ/邮件等外部通知解析：
+
+```
+RESULT=打卡成功
+RESULT_KEY=checkin_success
+EXIT_CODE=0
+```
+
+| 分类 | RESULT_KEY | 退出码 | 说明 |
+|------|------------|--------|------|
+| ✅ 打卡成功 | `checkin_success` | 0 | 提交成功（并回查确认已签到） |
+| ✅ 今日已签到 | `already_checked` | 0 | 幂等短路，未重复提交 |
+| ℹ️ 无打卡任务 | `no_task` | 0 | 今天没有下发任务 |
+| ❌ 登录失败 | `login_failed` | 20 | 统一认证登录被拒（密码错/验证码多次失败） |
+| ❌ token获取失败 | `token_fetch_failed` | 21 | 缺 token 且无法自动登录（缺配置/依赖/网络） |
+| ❌ token无效 | `token_invalid` | 22 | token 过期或被踢下线 |
+| ❌ 打卡失败 | `checkin_failed` | 30 | 提交接口报错、回查不符或接口异常 |
+
+只有 4 个失败类会返回非 0 退出码，所以 Actions 不会因为"今天已签到/无任务"而报红。
+另有 3 个辅助状态（`dry_run` 演练、`skipped` 窗口外跳过、`checked_only` 状态检查），
+仅在使用 `--dry-run` / `--strict-window` / `--check-only` 时出现，退出码均为 0。
+
+`--json` 输出中也包含同样的 `result` / `result_key` / `exit_code` 字段。
 
 ---
 
