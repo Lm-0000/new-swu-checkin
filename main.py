@@ -262,7 +262,9 @@ def run(args: argparse.Namespace) -> int:
             return finish(CHECKIN_FAILED, f"查询今日任务失败：{exc}",
                           as_json=as_json)
         status = (task or {}).get("qdzt") or "无任务"
-        detail = f"学号 {student_id}，今日状态：{status}（{describe_task(task)}）"
+        detail = f"学号 {student_id}，今日状态：{status}"
+        if task:
+            detail += f"（{describe_task(task)}）"
         return finish(CHECKED_ONLY, detail, as_json=as_json,
                       summary=True, extra={"student_id": student_id,
                                            "task": task,
