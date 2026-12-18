@@ -146,10 +146,17 @@ python tools/local_login.py --check
 
 ## 5. 定时策略（很重要）
 
-GitHub 的 `schedule` 有两个坑：**按 UTC 计算**、**高峰期延迟 10~40 分钟**，仓库 60 天无提交还会暂停。对策：
+GitHub 自带的 `schedule` 有两个坑：**按 UTC 计算**、**高峰期延迟 10~40 分钟**，
+仓库 60 天无提交还会被暂停。所以本项目**以 cron-job.org 外部触发为主**，
+仓库里只留一个兜底 schedule：
 
-- 工作流排了 `13:10 / 13:40 / 14:10 UTC`（北京 21:10 / 21:40 / 22:10）三次，脚本幂等；
-- 想准点可用外部定时器调 `workflow_dispatch`：
+| 触发源 | 时间（北京） | 作用 |
+|--------|--------------|------|
+| cron-job.org 任务 1 | 21:08 | 主触发 |
+| cron-job.org 任务 2 | 22:10 | 备份触发（脚本幂等，已签到会直接返回） |
+| GitHub `schedule` | 22:40（UTC 14:40） | 兜底，防外部触发偶发失效 |
+
+cron-job.org 上的任务配置（`console.cron-job.org/jobs → CREATE CRONJOB`）：
 
 ```
 URL:      https://api.github.com/repos/<用户名>/<仓库>/actions/workflows/checkin.yml/dispatches
@@ -158,10 +165,18 @@ Headers:  Authorization: token <GH_PAT>
           Accept: application/vnd.github+json
           Content-Type: application/json
 Body:     {"ref":"main"}
-Schedule: 30 13 * * *   # UTC 13:30 = 北京 21:30
+Schedule: 8 21 * * *    # 任务1：每天 21:08（时区选 Asia/Shanghai）
+          10 22 * * *   # 任务2：每天 22:10
 ```
 
-返回 **204** 即触发成功（cron-job.org 免费版也行）。
+返回 **204** 即触发成功（cron-job.org 的 "Successful" 只代表触发成功；
+实际打卡结果要看 Actions 运行记录里的 `RESULT=` 或 Step Summary）。
+
+> 注意：PAT 需要 `repo` 权限（fine-grained 则给目标仓库的 `Actions: Read and write`）。
+> 不要把 PAT 写进仓库，只放在 cron-job.org 的 Headers 里。
+
+工作流本身也做了适配：`schedule` 只剩一个兜底时间；Step Summary 会记录
+本次是 `workflow_dispatch` 还是 `schedule` 触发，便于排查。
 
 ---
 

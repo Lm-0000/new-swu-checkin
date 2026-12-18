@@ -1,17 +1,16 @@
 name: SWU 自动打卡
 
-# 说明：
-#   * GitHub 的 schedule 一律按 UTC 计算，北京时间 21:xx = UTC 13:xx；
-#   * 定时任务可能延迟（高峰期常见 10-40 分钟），所以排了 3 个时间点，
-#     脚本本身是幂等的：发现「已签到」会直接返回成功；
-#   * 建议再配一个外部定时器（见 README）通过 workflow_dispatch 触发，
-#     既绕开延迟，也能避免仓库 60 天无提交被暂停 schedule。
+# 触发方式说明（与 cron-job.org 配合）：
+#   · 主定时由 cron-job.org 通过 workflow_dispatch 调用本工作流
+#     （POST /repos/<user>/<repo>/actions/workflows/checkin.yml/dispatches，
+#       body {"ref":"main"}，返回 204 即成功）；
+#   · 仓库内只保留一个兜底 schedule（22:40 北京），防止外部触发偶发失效；
+#   · 脚本是幂等的：同一天多次触发，第一次之后都会返回「今日已签到」。
 
 on:
+  # 兜底自检：UTC 14:40 = 北京 22:40（仍在 21:00-23:30 窗口内）
   schedule:
-    - cron: '10 13 * * *'   # 21:10 北京
-    - cron: '40 13 * * *'   # 21:40 北京（备份）
-    - cron: '10 14 * * *'   # 22:10 北京（备份）
+    - cron: '40 14 * * *'
   workflow_dispatch:
 
 permissions:
@@ -45,6 +44,13 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt -r requirements-login.txt
 
+      # 缓存 Chromium，外部高频触发时省掉 ~130MB 下载
+      - name: 缓存 Playwright 浏览器
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: pw-${{ runner.os }}-${{ hashFiles('requirements-login.txt') }}
+
       - name: 安装 Chromium（统一认证自动登录用）
         run: python -m playwright install --with-deps chromium
 
@@ -64,7 +70,18 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: python main.py
 
+      - name: 记录触发来源
+        if: always()
+        run: |
+          {
+            echo ""
+            echo "---"
+            echo "- 触发方式：\`${{ github.event_name }}\`"
+            echo "- 触发者：\`${{ github.actor }}\`"
+            echo "- 提交：\`${GITHUB_SHA::7}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: 汇总
         if: always()
         run: |
-          echo "运行结果已写入本次任务的 Summary 页面。" >> "$GITHUB_STEP_SUMMARY"
+          echo "运行结果见上方 Summary；本地/外部通知可解析日志末尾的 RESULT= 行。" >> "$GITHUB_STEP_SUMMARY"
