@@ -108,13 +108,17 @@ token 来源：统一认证自动登录，值：xxxx...xxxx
 
 配好 `SWU_USERNAME` + `SWU_PASSWORD` 即可，程序每次先试 token，失效就自动走：
 
-1. Playwright 打开统一认证页 → 点「统一认证登录」→ 进入 idm 账号密码页；
+1. Playwright 打开统一认证页，**等瑞数脚本就绪（约 3 秒）**后点「统一认证登录」
+   → 进入 idm 账号密码页；若这一步被瑞数拦（HTTP 400），自动改用
+   「直连 idm 授权地址」的备用策略；
 2. 读取当次 DES 密钥 `#random`、验证码图片、Cookie 后**立刻关闭浏览器**；
 3. ddddocr 识别验证码 → `requests` POST 登录（`swu_des` 加密学号密码）；
 4. 跟 CAS 回调链取 `ticket=ST-...` → `exchange-token` 换 `fighter-auth-token`；
 5. 校验 token → 打卡。
 
 验证码识别错会换一张重试（默认 3 次）；服务端明确提示密码错误则立即停止，避免累计错误次数。
+浏览器侧会用系统解析到的 IP 固定 `--host-resolver-rules`，规避 Runner 上
+Chromium 偶发的 `ERR_NAME_NOT_RESOLVED`。
 
 ### 4.2 用已有 token（最省资源）
 
@@ -235,6 +239,7 @@ EXIT_CODE=0
 | `统一认证自动登录失败：验证码…` | OCR 没识别对，程序会自动换图重试；可调大重试或直接配 `SWU_TOKEN` |
 | `统一认证登录失败：密码错误` | `SWU_PASSWORD` 不对；**不要反复重试**，以免账号锁定 |
 | `打开登录页失败 / 400` | 浏览器参数被改；确认使用 `swu_login.BROWSER_ARGS`（含 `--disable-blink-features=AutomationControlled`） |
+| 连续多次 `登录接口返回 HTTP 400` | 瑞数对**短时间高频登录**会限流（本机调试常见）；等 10 分钟以上，或改用 `SWU_TOKEN`。CI 每次是新 IP，一般不受影响 |
 | `token 已失效` + 退出码 2 | 本地跑 `tools/local_login.py --auto` 刷新，或检查 Secrets |
 | `接口返回了非 JSON 内容` | 网关返回 HTML（WAF/维护页），看日志片段 |
 | `HTTP 500` 重试后失败 | 学校服务端抖动，等下次定时或手动重跑 |

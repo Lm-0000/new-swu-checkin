@@ -27,6 +27,7 @@ import base64
 import json
 import logging
 import os
+import socket
 import time
 import urllib.parse
 from typing import Optional
@@ -61,6 +62,12 @@ BROWSER_ARGS = [
     "--disable-dev-shm-usage",
     "--disable-gpu",
 ]
+
+# 登录链路涉及的域名（都解析到同一台服务器）
+LOGIN_HOSTS = ("of.swu.edu.cn", "uaaap.swu.edu.cn", "idm.swu.edu.cn")
+
+# 瑞数脚本加载完成后才能点「统一认证登录」，点太快会让下一页直接 400
+LOGIN_SETTLE_SECONDS = 2.5
 USER_PATH = "/fighter-middle/api/auth/user?appType=fighter-portal"
 
 # 门户前端 js/app.*.js 里 $encryption 用的 RSA 公钥（PKCS#1 v1.5 + Base64）
@@ -293,11 +300,81 @@ def _login_page_hint(html: str) -> str:
     return ""
 
 
-def _open_login_page(headless: bool, timeout_ms: int) -> dict:
+def resolve_login_hosts(
+    hosts: tuple[str, ...] = LOGIN_HOSTS,
+    *,
+    attempts: int = 3,
+) -> dict[str, str]:
     """
-    打开统一认证页并跳到 idm 账号密码登录页，收集：
-    DES 密钥、goto、验证码图片、Cookie、UA。
-    浏览器用完立即关闭，后续请求全部走 requests。
+    用系统解析器把登录域名解析成 IP。
+
+    GitHub Runner 上 Chromium 自带的解析器偶尔会 ERR_NAME_NOT_RESOLVED，
+    而 Python（系统 getaddrinfo）通常是好的。拿到 IP 后用
+    --host-resolver-rules 固定映射，可绕开浏览器侧 DNS 抖动。
+    """
+    resolved: dict[str, str] = {}
+    for host in hosts:
+        for index in range(attempts):
+            try:
+                infos = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+                if infos:
+                    resolved[host] = infos[0][4][0]
+                    log.debug("DNS %s -> %s", host, resolved[host])
+                    break
+            except OSError as exc:
+                log.warning("解析 %s 失败（%d/%d）：%s", host, index + 1,
+                            attempts, exc)
+                if index + 1 < attempts:
+                    time.sleep(1.5 * (index + 1))
+    missing = [h for h in hosts if h not in resolved]
+    if missing:
+        log.warning("以下域名未能解析：%s", ", ".join(missing))
+    return resolved
+
+
+def build_browser_args(host_map: Optional[dict[str, str]] = None) -> list[str]:
+    """在反检测参数基础上，追加固定 DNS 映射。"""
+    args = list(BROWSER_ARGS)
+    mapping = host_map if host_map is not None else {}
+    if mapping:
+        rules = ",".join(f"MAP {host} {ip}" for host, ip in mapping.items())
+        args.append(f"--host-resolver-rules={rules}")
+    return args
+
+
+def _prepare_uaaap_session() -> tuple[str, dict[str, str]]:
+    """
+    用 requests 走一遍统一认证入口，拿到 uaaap 登录页 URL 和会话 Cookie。
+    这一步不经过浏览器，不受瑞数对"页面内点击"的拦截影响。
+    """
+    session = new_session()
+    try:
+        resp = session.get(CAS_ENTRY_URL, timeout=(5, 25), allow_redirects=True)
+    except requests.RequestException as exc:
+        raise LoginError(f"访问统一认证入口失败（DNS/网络）：{exc}") from exc
+    if "uaaap.swu.edu.cn" not in resp.url:
+        raise LoginError(
+            f"统一认证入口跳转异常（HTTP {resp.status_code}）：{resp.url[:120]}")
+    cookies = {c.name: c.value for c in session.cookies}
+    log.debug("uaaap 会话就绪：%d 个 Cookie", len(cookies))
+    return resp.url, cookies
+
+
+def _idm_authorize_url(uaaap_url: str) -> str:
+    """由 uaaap 登录页 URL 拼出 idm 的 OAuth2 授权地址（等价于页面里的 goto）。"""
+    return (
+        "http://idm.swu.edu.cn/am/oauth2/authorize?service=initService"
+        "&response_type=code&client_id=7c1zoklojl9bbih6"
+        "&scope=uid+cn+userIdCode"
+        "&redirect_uri=" + urllib.parse.quote(uaaap_url, safe="")
+        + "&federalEnable=true&decision=Allow"
+    )
+
+
+def _open_login_page_direct(headless: bool, timeout_ms: int) -> dict:
+    """
+    策略 B：不点按钮，直接用 requests 拿到的 uaaap 会话拼出 idm 授权地址，
+    让浏览器只打开 idm 登录页。用于策略 A（点击）被瑞数拦下时兜底。
     """
     try:
         from playwright.sync_api import sync_playwright
@@ -307,14 +384,93 @@ def _open_login_page(headless: bool, timeout_ms: int) -> dict:
             "请 pip install playwright && python -m playwright install chromium"
         ) from exc
 
+    uaaap_url, uaaap_cookies = _prepare_uaaap_session()
+    idm_url = _idm_authorize_url(uaaap_url)
+    host_map = resolve_login_hosts()
+
     with sync_playwright() as p:
         try:
             browser = p.chromium.launch(
                 headless=headless,
                 ignore_default_args=["--enable-automation"],
-                args=BROWSER_ARGS,
+                args=build_browser_args(host_map),
             )
         except Exception as exc:  # 浏览器未安装等
+            raise LoginUnavailable(f"浏览器启动失败：{exc}") from exc
+        try:
+            ctx = browser.new_context(
+                locale="zh-CN",
+                viewport={"width": 1280, "height": 900},
+                user_agent=DEFAULT_UA,
+            )
+            ctx.add_cookies([
+                {"name": name, "value": value,
+                 "domain": "uaaap.swu.edu.cn", "path": "/"}
+                for name, value in uaaap_cookies.items()
+            ])
+            page = ctx.new_page()
+            last_error: Optional[Exception] = None
+            for attempt in range(2):
+                try:
+                    page.goto(idm_url, wait_until="domcontentloaded",
+                              timeout=timeout_ms)
+                    page.wait_for_selector("#loginName", state="attached",
+                                           timeout=timeout_ms)
+                    last_error = None
+                    break
+                except Exception as exc:
+                    last_error = exc
+                    log.warning("打开 idm 登录页失败（%d/2）：%s",
+                                attempt + 1, exc)
+                    time.sleep(2 * (attempt + 1))
+            if last_error is not None:
+                raise LoginError(
+                    f"打开 idm 登录页失败：{last_error}。"
+                    f"已解析域名：{host_map or '无'}"
+                ) from last_error
+            time.sleep(LOGIN_SETTLE_SECONDS)  # 等验证码 / 瑞数脚本就绪
+            captcha = page.locator("#kaptchaImage").first
+            captcha.wait_for(state="visible", timeout=15000)
+            browser_cookies = {c["name"]: c["value"] for c in ctx.cookies()}
+            return {
+                "random": page.eval_on_selector("#random", "el => el.value"),
+                "goto": page.eval_on_selector(
+                    "form[name=Login] input[name=goto]", "el => el.value"),
+                "captcha": captcha.screenshot(),
+                "cookies": {**uaaap_cookies, **browser_cookies},
+                "user_agent": page.evaluate("navigator.userAgent"),
+            }
+        finally:
+            try:
+                browser.close()
+            except Exception:
+                pass
+
+
+def _open_login_page_click(headless: bool, timeout_ms: int) -> dict:
+    """
+    策略 A（默认）：打开统一认证入口 → 等瑞数脚本就绪 → 点「统一认证登录」
+    → 进入 idm 账号密码页，收集 DES 密钥、goto、验证码、Cookie、UA。
+
+    注意：点得太早会让 reload 被瑞数打成 400，所以必须先 settle 几秒。
+    """
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError as exc:  # pragma: no cover
+        raise LoginUnavailable(
+            "缺少 playwright，无法自动登录；"
+            "请 pip install playwright && python -m playwright install chromium"
+        ) from exc
+
+    host_map = resolve_login_hosts()
+    with sync_playwright() as p:
+        try:
+            browser = p.chromium.launch(
+                headless=headless,
+                ignore_default_args=["--enable-automation"],
+                args=build_browser_args(host_map),
+            )
+        except Exception as exc:  # pragma: no cover
             raise LoginUnavailable(f"浏览器启动失败：{exc}") from exc
         try:
             ctx = browser.new_context(
@@ -325,13 +481,20 @@ def _open_login_page(headless: bool, timeout_ms: int) -> dict:
             page = ctx.new_page()
             page.goto(CAS_ENTRY_URL, wait_until="domcontentloaded",
                       timeout=timeout_ms)
-            # uaaap 首页的"统一认证登录"按钮 → 跳 idm
-            for selector in ("div.loginMethd", "img[src*='unified_button']"):
-                locator = page.locator(selector).first
-                if locator.count():
-                    locator.click()
-                    break
-            page.wait_for_selector("#loginName", timeout=timeout_ms)
+            page.wait_for_selector(
+                "#loginName, div.loginMethd, img[src*='unified_button']",
+                state="attached", timeout=timeout_ms)
+            if page.locator("#loginName").count() == 0:
+                time.sleep(LOGIN_SETTLE_SECONDS)  # 等瑞数 JS 完成
+                for selector in ("div.loginMethd",
+                                 "img[src*='unified_button']"):
+                    locator = page.locator(selector).first
+                    if locator.count():
+                        locator.click()
+                        break
+                page.wait_for_selector("#loginName", state="attached",
+                                       timeout=timeout_ms)
+            time.sleep(LOGIN_SETTLE_SECONDS)
             captcha = page.locator("#kaptchaImage").first
             captcha.wait_for(state="visible", timeout=15000)
             return {
@@ -349,11 +512,24 @@ def _open_login_page(headless: bool, timeout_ms: int) -> dict:
                 pass
 
 
+def _open_login_page(headless: bool, timeout_ms: int,
+                     strategy: str = "click") -> dict:
+    """按策略打开登录页：click（默认）或 direct（兜底）。"""
+    if strategy == "direct":
+        return _open_login_page_direct(headless, timeout_ms)
+    return _open_login_page_click(headless, timeout_ms)
+
+
 def _follow_to_ticket(session: requests.Session, location: str,
                       max_hops: int = 14) -> str:
     """跟着 CAS 回调链走，直到拿到门户的 ST 票据。"""
     url = location
     for _ in range(max_hops):
+        # uaaap 的联邦登录入口要带 federalEnable=true 才会直接换票，
+        # 等价于页面上点「统一认证登录」时 JS 给 URL 追加的参数。
+        if "uaaap.swu.edu.cn/cas/login" in url and "federalEnable" not in url:
+            url += "&" if "?" in url else "?"
+            url += "federalEnable=true"
         resp = session.get(url, timeout=(5, 30), allow_redirects=False,
                            headers={"Referer": "https://of.swu.edu.cn/"})
         ticket = _pick_ticket(url)
@@ -403,10 +579,16 @@ def login_with_cas_browser(
     ocr = _require_ocr()
     last_error = ""
 
+    # 前两次用"点击统一认证"（正常路径），后面用"直连 idm"兜底
+    strategies = ["click", "click", "direct", "direct"]
     for attempt in range(1, max_attempts + 1):
-        log.info("统一认证自动登录：第 %d/%d 次尝试", attempt, max_attempts)
+        strategy = strategies[min(attempt - 1, len(strategies) - 1)]
+        if attempt > 1:
+            time.sleep(5)  # 给瑞数/网关一点冷却时间
+        log.info("统一认证自动登录：第 %d/%d 次尝试（策略 %s）",
+                 attempt, max_attempts, strategy)
         try:
-            page_data = _open_login_page(headless, timeout_ms)
+            page_data = _open_login_page(headless, timeout_ms, strategy)
         except LoginUnavailable:
             raise
         except Exception as exc:
@@ -628,6 +810,9 @@ def update_github_secret(
 def maybe_sync_secret(token: str) -> bool:
     """当环境里配了 GH_PAT/GH_REPO 且允许时，把 token 写回仓库 Secret。"""
     if os.environ.get("SWU_SYNC_SECRET", "1") not in ("1", "true", "True"):
+        return False
+    if not (os.environ.get("GH_PAT") and os.environ.get("GH_REPO")):
+        log.info("未配置 GH_PAT / GH_REPO，跳过 token 回写（下次运行仍需重新登录）")
         return False
     return update_github_secret(
         repo=(os.environ.get("GH_REPO") or "").strip(),

@@ -199,5 +199,51 @@ class TestBrowserLoginHelpers(unittest.TestCase):
         self.assertEqual(swu_login._login_page_hint("正常页面"), "")
 
 
+class TestBrowserNetwork(unittest.TestCase):
+    def test_build_browser_args_injects_dns_mapping(self):
+        args = swu_login.build_browser_args({"of.swu.edu.cn": "1.2.3.4"})
+        self.assertIn("--disable-blink-features=AutomationControlled", args)
+        rules = [a for a in args if a.startswith("--host-resolver-rules=")]
+        self.assertEqual(len(rules), 1)
+        self.assertIn("MAP of.swu.edu.cn 1.2.3.4", rules[0])
+
+    def test_build_browser_args_without_mapping(self):
+        args = swu_login.build_browser_args({})
+        self.assertFalse(any("host-resolver-rules" in a for a in args))
+
+    def test_resolve_login_hosts(self):
+        fake = [(2, 1, 6, "", ("9.9.9.9", 443))]
+        with mock.patch.object(swu_login.socket, "getaddrinfo",
+                               return_value=fake):
+            mapping = swu_login.resolve_login_hosts(("a.cn", "b.cn"))
+        self.assertEqual(mapping, {"a.cn": "9.9.9.9", "b.cn": "9.9.9.9"})
+
+    def test_resolve_login_hosts_gives_up_gracefully(self):
+        with mock.patch.object(swu_login.socket, "getaddrinfo",
+                               side_effect=OSError("boom")), \
+             mock.patch.object(swu_login.time, "sleep"):
+            mapping = swu_login.resolve_login_hosts(("a.cn",), attempts=3)
+        self.assertEqual(mapping, {})
+
+    def test_idm_authorize_url_escapes_redirect(self):
+        uaaap = "https://uaaap.swu.edu.cn/cas/login?service=x&originalRequestUrl=y"
+        url = swu_login._idm_authorize_url(uaaap)
+        self.assertTrue(url.startswith("http://idm.swu.edu.cn/am/oauth2/authorize?"))
+        self.assertIn("client_id=7c1zoklojl9bbih6", url)
+        self.assertIn("federalEnable=true", url)
+        self.assertNotIn("originalRequestUrl=y&", url)  # 已被转义进 redirect_uri
+        self.assertIn("redirect_uri=", url)
+
+    def test_prepare_uaaap_session_requires_uaaap_redirect(self):
+        class R:
+            status_code = 200
+            url = "https://of.swu.edu.cn/something"
+
+        with mock.patch.object(swu_login, "new_session") as ns:
+            ns.return_value.get.return_value = R()
+            with self.assertRaises(swu_login.LoginError):
+                swu_login._prepare_uaaap_session()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
