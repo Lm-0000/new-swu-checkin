@@ -54,8 +54,29 @@ jobs:
       - name: 安装 Chromium（统一认证自动登录用）
         run: python -m playwright install --with-deps chromium
 
+      # token 只有几小时寿命：同一晚的第二、三次触发直接复用上一次登录的 token，
+      # 避免重复登录（少一次瑞数/验证码/DNS 风险）。跨天失效会自动重新登录。
+      - name: 恢复 token 缓存
+        uses: actions/cache@v4
+        with:
+          path: .swu_token
+          key: swu-token-${{ github.run_id }}
+          restore-keys: |
+            swu-token-
+
       - name: 离线自检
         run: python -m unittest discover -s tests -v
+
+      - name: 网络自检
+        run: |
+          python - <<'PY'
+          import socket
+          for host in ("of.swu.edu.cn", "uaaap.swu.edu.cn", "idm.swu.edu.cn"):
+              try:
+                  print(f"DNS {host} -> {socket.gethostbyname(host)}")
+              except Exception as exc:
+                  print(f"DNS {host} -> FAIL: {exc}")
+          PY
 
       - name: 执行打卡
         env:
@@ -68,7 +89,18 @@ jobs:
           # 配了 GH_PAT 时，自动登录拿到的新 token 会写回 Secret SWU_TOKEN
           GH_PAT: ${{ secrets.GH_PAT }}
           GH_REPO: ${{ github.repository }}
-        run: python main.py
+        run: |
+          set +e
+          python main.py
+          code=$?
+          # 20=登录失败 21=token获取失败：多半是 Runner 侧 DNS/网络抖动，延迟重试一次
+          if [ "$code" -eq 20 ] || [ "$code" -eq 21 ]; then
+            echo "::warning::登录/token 获取失败（exit=$code），90 秒后重试一次"
+            sleep 90
+            python main.py
+            code=$?
+          fi
+          exit "$code"
 
       - name: 记录触发来源
         if: always()
