@@ -525,11 +525,6 @@ def _follow_to_ticket(session: requests.Session, location: str,
     """跟着 CAS 回调链走，直到拿到门户的 ST 票据。"""
     url = location
     for _ in range(max_hops):
-        # uaaap 的联邦登录入口要带 federalEnable=true 才会直接换票，
-        # 等价于页面上点「统一认证登录」时 JS 给 URL 追加的参数。
-        if "uaaap.swu.edu.cn/cas/login" in url and "federalEnable" not in url:
-            url += "&" if "?" in url else "?"
-            url += "federalEnable=true"
         resp = session.get(url, timeout=(5, 30), allow_redirects=False,
                            headers={"Referer": "https://of.swu.edu.cn/"})
         ticket = _pick_ticket(url)
@@ -537,6 +532,12 @@ def _follow_to_ticket(session: requests.Session, location: str,
             return ticket
         loc = resp.headers.get("Location")
         if resp.status_code not in (301, 302, 303, 307) or not loc:
+            # 若停在 uaaap 登录页，说明还没触发联邦换票；
+            # 补上 federalEnable=true 再走一次（等价于页面点击后的 reload）。
+            if ("uaaap.swu.edu.cn/cas/login" in url
+                    and "federalEnable" not in url):
+                url += ("&" if "?" in url else "?") + "federalEnable=true"
+                continue
             return ""
         url = urllib.parse.urljoin(resp.url, loc)
     return ""
