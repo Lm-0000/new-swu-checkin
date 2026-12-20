@@ -225,6 +225,30 @@ class TestBrowserLoginHelpers(unittest.TestCase):
              mock.patch.object(swu_login.shutil, "which", return_value=None):
             self.assertEqual(swu_login.find_chrome_path(), "")
 
+    def test_recognize_captcha_reads_confidence(self):
+        class Ocr:
+            def classification(self, image, probability=False):
+                if probability:
+                    return {"text": "1234", "confidence": 0.97}
+                return "1234"
+
+        with mock.patch.object(swu_login, "_require_ocr", return_value=Ocr()):
+            code, confidence = swu_login._recognize_captcha(PNG_1PX)
+        self.assertEqual(code, "1234")
+        self.assertAlmostEqual(confidence, 0.97)
+
+    def test_recognize_captcha_falls_back_without_probability(self):
+        class Ocr:
+            def classification(self, image, probability=False):
+                if probability:
+                    raise TypeError("旧版不支持")
+                return " ab12 "
+
+        with mock.patch.object(swu_login, "_require_ocr", return_value=Ocr()):
+            code, confidence = swu_login._recognize_captcha(PNG_1PX)
+        self.assertEqual(code, "ab12")
+        self.assertEqual(confidence, 0.0)
+
 
 class TestBrowserNetwork(unittest.TestCase):
     def test_build_browser_args_injects_dns_mapping(self):

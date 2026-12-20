@@ -659,6 +659,49 @@ def _captcha_png_bytes(dp, *, timeout_s: float = 8.0) -> bytes:
     return b""
 
 
+def _recognize_captcha(png: bytes) -> tuple[str, float]:
+    """
+    识别验证码，返回 (code, 置信度)。
+
+    ddddocr 的 probability=True 会给出逐字符概率，取整体 confidence。
+    有了置信度就能"认不准就换一张"，而不是拿猜的结果去撞——撞错一次
+    整个登录页就废了（瑞数会把后续加载拦成空白页）。
+    """
+    ocr = _require_ocr()
+    try:
+        res = ocr.classification(png, probability=True)
+    except Exception:  # pragma: no cover - 老版本 ddddocr 不支持 probability
+        return (ocr.classification(png) or "").strip(), 0.0
+    if isinstance(res, dict):
+        code = str(res.get("text") or "").strip()
+        try:
+            confidence = float(res.get("confidence") or 0.0)
+        except (TypeError, ValueError):
+            confidence = 0.0
+        return code, confidence
+    return str(res or "").strip(), 0.0
+
+
+def _get_confident_captcha(dp) -> str:
+    """反复换图，直到 OCR 自信地读出 4 位验证码；认不准就不提交。"""
+    last = ""
+    for _ in range(MAX_CAPTCHA_READS):
+        raw = _captcha_png_bytes(dp)
+        if not raw:
+            time.sleep(0.5)
+            continue
+        code, confidence = _recognize_captcha(raw)
+        last = code
+        if len(code) == 4 and confidence >= MIN_CAPTCHA_CONFIDENCE:
+            log.info("验证码 %s（置信度 %.2f）", code, confidence)
+            return code
+        log.debug("验证码 %r 置信度 %.2f 偏低，换一张", code, confidence)
+        _refresh_idm_captcha(dp)
+    log.warning("连续 %d 张验证码都认不准（最后一张 %r）",
+                MAX_CAPTCHA_READS, last)
+    return ""
+
+
 def _refresh_idm_captcha(dp) -> None:
     """
     在同一个登录页里换一张验证码（不重新加载页面）。
@@ -721,7 +764,7 @@ def login_with_chrome(
             "未找到 Chrome 可执行文件，无法用真实 Chrome 登录；"
             "可用 SWU_CHROME_PATH 指定路径")
 
-    ocr = _require_ocr()
+    _require_ocr()  # 提前确认 OCR 依赖可用（缺了就抛 LoginUnavailable）
     profile_dir = tempfile.mkdtemp(prefix="swu-chrome-")
 
     co = ChromiumOptions()
@@ -769,28 +812,11 @@ def login_with_chrome(
                     dp.ele("#loginName").clear().input(username)
                     dp.ele("#password").clear().input(password)
                     need_refill = False
-                if captcha_try > 1:
-                    _refresh_idm_captcha(dp)
 
-                img_path = os.path.join(profile_dir, "captcha.png")
-                try:
-                    raw = _captcha_png_bytes(dp)
-                    if not raw:
-                        last_error = "取不到验证码图片（可能被瑞数拦截或未加载完）"
-                        log.warning(last_error)
-                        time.sleep(1.0)
-                        continue
-                    with open(img_path, "wb") as fh:
-                        fh.write(raw)
-                    code = (ocr.classification(raw) or "").strip()
-                except Exception as exc:
-                    last_error = f"识别验证码失败：{exc}"
-                    log.warning(last_error)
-                    time.sleep(1.0)
-                    continue
+                code = _get_confident_captcha(dp)
                 if not code:
-                    log.warning("验证码识别为空，换一张")
-                    continue
+                    last_error = "验证码多张都识别不确定，未提交"
+                    break
 
                 try:
                     cap = dp.ele("#validateCode", timeout=10)
@@ -871,6 +897,12 @@ def _idm_login_url(uaaap_url: str) -> str:
 
 
 CAPTCHA_ERROR_HINTS = ("验证码输入不正确", "验证码不正确", "验证码错误")
+
+# 验证码识别的置信度门槛：低于这个值就换一张，绝不提交（提交错一次
+# 整个登录页就废了，只能等几分钟换新会话）
+MIN_CAPTCHA_CONFIDENCE = 0.85
+# 最多换多少张验证码来找一张认得准的（每张只是一次 GET，代价很小）
+MAX_CAPTCHA_READS = 12
 
 
 def _looks_like_captcha_error(text: str) -> bool:
