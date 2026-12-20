@@ -766,6 +766,41 @@ def _refresh_idm_captcha(dp) -> None:
     time.sleep(1.5)
 
 
+def _click_unified_entry(dp, *, settle: float = LOGIN_SETTLE_SECONDS,
+                         timeout: float = 30.0) -> bool:
+    """
+    在统一认证入口页点「统一认证登录」，进入 idm 账号密码页。
+
+    跳转地址是瑞数脚本（/cas/tac/load.js 里的 _goLogin）在点击时动态生成的，
+    所以这条路的会话服务端认；手工拼 idm 地址虽然也能渲染出表单，
+    但提交时验证码怎么填都会被判"验证码输入不正确"。
+    """
+    btn = None
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        btn = (dp.ele("@src=img/unified_button.png", timeout=2)
+               or dp.ele("div.loginMethd", timeout=2))
+        if btn:
+            break
+        time.sleep(0.5)
+    if not btn:
+        return False
+    time.sleep(settle)  # 等瑞数脚本就绪，点太早下一页会被打成 400
+    try:
+        btn.click()
+    except Exception:  # pragma: no cover - 点击失败就直接调页面函数
+        try:
+            dp.run_js("_goLogin && _goLogin();")
+        except Exception:
+            return False
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if dp.ele("#loginName", timeout=1):
+            return True
+        time.sleep(0.5)
+    return False
+
+
 def login_with_chrome(
     username: str,
     password: str,
@@ -825,16 +860,26 @@ def login_with_chrome(
     try:
         # 只加载一次登录页：实测同一 IP 短时间内重新加载会被瑞数判成异常
         # （整页空白），所以验证码识别错时只在**当前页面**换一张图重试。
-        for page_attempt in range(1, 3):
+        #
+        # 入口优先走"点统一认证"（与真人一致，页面自己生成跳转地址）：
+        # 直连拼出来的 idm 地址虽然能渲染出表单，但会话不被服务端认，
+        # 表现就是验证码怎么填都被判"验证码输入不正确"。
+        for page_attempt, entry in enumerate(("click", "direct"), start=1):
             try:
-                uaaap_url, _ = _prepare_uaaap_session()
+                _prepare_uaaap_session()  # 顺便确认 uaaap 可达
             except LoginError as exc:
-                last_error = f"获取 uaaap 会话失败：{exc}"
+                last_error = f"访问统一认证入口失败：{exc}"
                 log.warning(last_error)
                 time.sleep(5)
                 continue
-            login_url = _idm_login_url(uaaap_url)
-            dp.get(login_url)
+            dp.get(CAS_ENTRY_URL if entry == "click" else _idm_login_url(
+                _prepare_uaaap_session()[0]))
+            if entry == "click":
+                if not _click_unified_entry(dp):
+                    last_error = "点「统一认证登录」后没有进入登录页（疑似被瑞数拦截）"
+                    log.warning("%s，冷却 %d 秒后重试", last_error, 60 * page_attempt)
+                    time.sleep(60 * page_attempt)
+                    continue
             if not dp.ele("#loginName", timeout=20):
                 last_error = "idm 登录页未渲染出登录框（疑似被瑞数拦截）"
                 log.warning("%s，冷却 %d 秒后重试", last_error, 60 * page_attempt)
