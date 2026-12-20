@@ -682,8 +682,29 @@ def _recognize_captcha(png: bytes) -> tuple[str, float]:
     return str(res or "").strip(), 0.0
 
 
+_ocr_beta_engine = None
+
+
+def _require_ocr_beta():
+    """ddddocr 的 beta 模型：和默认模型互补，用来做"双模型投票"。"""
+    global _ocr_beta_engine
+    if _ocr_beta_engine is None:
+        try:
+            import ddddocr
+
+            _ocr_beta_engine = ddddocr.DdddOcr(show_ad=False, beta=True)
+        except Exception:  # beta 不可用就退化成单模型
+            _ocr_beta_engine = False
+    return _ocr_beta_engine or None
+
+
 def _get_confident_captcha(dp) -> str:
-    """反复换图，直到 OCR 自信地读出 4 位验证码；认不准就不提交。"""
+    """
+    反复换图，直到"能读准"为止；读不准就不提交。
+
+    只看置信度不够——实测 ddddocr 给出 1.00 也会认错，而提交错一次整个
+    登录页就废了。所以再让 beta 模型独立读一遍，两个模型结果一致才提交。
+    """
     last = ""
     for _ in range(MAX_CAPTCHA_READS):
         raw = _captcha_png_bytes(dp)
@@ -691,12 +712,26 @@ def _get_confident_captcha(dp) -> str:
             time.sleep(0.5)
             continue
         code, confidence = _recognize_captcha(raw)
-        last = code
-        if len(code) == 4 and confidence >= MIN_CAPTCHA_CONFIDENCE:
-            log.info("验证码 %s（置信度 %.2f）", code, confidence)
-            return code
-        log.debug("验证码 %r 置信度 %.2f 偏低，换一张", code, confidence)
-        _refresh_idm_captcha(dp)
+        if len(code) != 4 or confidence < MIN_CAPTCHA_CONFIDENCE:
+            last = code
+            log.debug("验证码 %r 置信度 %.2f 偏低，换一张", code, confidence)
+            _refresh_idm_captcha(dp)
+            continue
+
+        beta = _require_ocr_beta()
+        if beta is not None:
+            try:
+                alt = (beta.classification(raw) or "").strip()
+            except Exception:  # pragma: no cover
+                alt = code
+            if alt and alt != code:
+                last = code
+                log.info("两个模型结果不一致（%s / %s），换一张", code, alt)
+                _refresh_idm_captcha(dp)
+                continue
+
+        log.info("验证码 %s（置信度 %.2f，双模型一致）", code, confidence)
+        return code
     log.warning("连续 %d 张验证码都认不准（最后一张 %r）",
                 MAX_CAPTCHA_READS, last)
     return ""

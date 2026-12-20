@@ -249,6 +249,11 @@ class TestBrowserLoginHelpers(unittest.TestCase):
         self.assertEqual(code, "ab12")
         self.assertEqual(confidence, 0.0)
 
+    def test_beta_ocr_degrades_gracefully(self):
+        with mock.patch.object(swu_login, "_ocr_beta_engine", None), \
+             mock.patch.dict(sys.modules, {"ddddocr": None}):
+            self.assertIsNone(swu_login._require_ocr_beta())
+
 
 class TestBrowserNetwork(unittest.TestCase):
     def test_build_browser_args_injects_dns_mapping(self):
