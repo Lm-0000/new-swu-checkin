@@ -60,14 +60,17 @@ class FakeSession:
 
 
 class TestEncrypt(unittest.TestCase):
+    # 只用合成密码：本仓库公开，测试里不允许出现真实凭据
+    FAKE_PASSWORD = "fake-pass-9x7"
+
     def test_encrypt_password_is_base64_rsa_block(self):
-        enc = swu_login.encrypt_password("asd3.1415926")
+        enc = swu_login.encrypt_password(self.FAKE_PASSWORD)
         self.assertEqual(len(enc), 172)  # 128 字节 -> Base64
-        self.assertNotIn("asd3", enc)
+        self.assertNotIn("fake-pass", enc)
         raw = base64.b64decode(enc)
         self.assertEqual(len(raw), 128)
         # 同一个密码每次加密结果都应不同（PKCS#1 v1.5 随机填充）
-        self.assertNotEqual(enc, swu_login.encrypt_password("asd3.1415926"))
+        self.assertNotEqual(enc, swu_login.encrypt_password(self.FAKE_PASSWORD))
 
 
 class TestLoginWithPassword(unittest.TestCase):

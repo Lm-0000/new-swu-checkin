@@ -18,14 +18,19 @@ env.sh
 browser_profile/
 .browser_profile/
 chrome_user_data/
+chrome_user_data_ci/
+**/.swu_token
 *.png.bak
 
 # 验证码临时图片
 images/
+captcha.png
+swu_captcha*.png
 
 # ===== 编辑器 / 系统 =====
 .idea/
 .vscode/
 *.swp
+*.log
 .DS_Store
 Thumbs.db

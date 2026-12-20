@@ -283,6 +283,8 @@ python -m unittest discover -s tests -v
 - 仓库里不写任何 token / 密码，全部走 Secrets；
 - 日志只打印 `mask_token()` 后的值；
 - 本地缓存 `.swu_token`、浏览器 profile 已加入 `.gitignore`；
+- **`tests/test_no_secrets.py` 会扫描全仓库**，命中"15 位数字（学号）/ 硬编码密码 / 硬编码 token /
+  硬编码 Authorization"就直接让测试失败（合成测试数据须以 `fake-` 开头）；
 - 若曾把 token 写进代码，请重新登录使其失效。
 
 ## 10. 已知限制
