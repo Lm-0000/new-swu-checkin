@@ -864,8 +864,10 @@ def login_with_chrome(
         # 入口优先走"点统一认证"（与真人一致，页面自己生成跳转地址）：
         # 直连拼出来的 idm 地址虽然能渲染出表单，但会话不被服务端认，
         # 表现就是验证码怎么填都被判"验证码输入不正确"。
-        for page_attempt, entry in enumerate(("idm_base", "click", "direct"),
-                                             start=1):
+        # 只有"点统一认证"这条路的会话会被服务端认（直连带 goto 的地址虽然
+        # 能渲染表单，但验证码永远被判错误），所以两次都走点击入口，中间留
+        # 足冷却时间——同一 IP 连点会被瑞数拦成 400/空白页。
+        for page_attempt, entry in enumerate(("click", "click"), start=1):
             try:
                 _prepare_uaaap_session()  # 顺便确认 uaaap 可达
             except LoginError as exc:
@@ -873,14 +875,8 @@ def login_with_chrome(
                 log.warning(last_error)
                 time.sleep(5)
                 continue
-            if entry == "idm_base":
-                # idm 自带的基础登录页（没有 goto/联邦参数）：会话干净，
-                # 验证码能被服务端正确校验；登录后再回入口页换票据。
-                dp.get(IDM_LOGIN_URL)
-            elif entry == "click":
-                dp.get(CAS_ENTRY_URL)
-            else:
-                dp.get(_idm_login_url(_prepare_uaaap_session()[0]))
+            dp.get(CAS_ENTRY_URL if entry == "click" else _idm_login_url(
+                _prepare_uaaap_session()[0]))
             if entry == "click":
                 if not _click_unified_entry(dp):
                     last_error = "点「统一认证登录」后没有进入登录页（疑似被瑞数拦截）"
@@ -955,24 +951,6 @@ def login_with_chrome(
                     log.warning("%s，同一页面换图重试", last_error)
                     time.sleep(1.5)
                     continue
-
-                if entry == "idm_base" and not _looks_like_captcha_error(body):
-                    # 基础登录页登录成功后 idm 只是建好了会话，还没有票据：
-                    # 再走一次统一认证入口，SSO 会把票据换回门户 token。
-                    log.info("基础登录页已通过，回统一认证入口换票据……")
-                    dp.get(CAS_ENTRY_URL)
-                    if not dp.ele("#loginName", timeout=2):
-                        _click_unified_entry(dp, settle=1.0)
-                    deadline = time.time() + token_wait_s
-                    while time.time() < deadline:
-                        token = _read_dp_token(dp)
-                        if token and validate_token(token):
-                            log.info("统一认证自动登录成功（基础登录页 + 入口换票）")
-                            return token
-                        time.sleep(0.5)
-                    last_error = "基础登录页登录后仍未换到 token"
-                    log.warning(last_error)
-                    break
 
                 last_error = f"登录未成功：{hint or (body[:80] or '页面空白')}"
                 log.warning(last_error)
