@@ -198,6 +198,33 @@ class TestBrowserLoginHelpers(unittest.TestCase):
         self.assertEqual(swu_login._login_page_hint("验证码不正确"), "验证码不正确")
         self.assertEqual(swu_login._login_page_hint("正常页面"), "")
 
+    def test_idm_login_url_wraps_authorize_into_goto(self):
+        uaaap = "https://uaaap.swu.edu.cn/cas/login?service=x&originalRequestUrl=y"
+        url = swu_login._idm_login_url(uaaap)
+        self.assertTrue(url.startswith(
+            "https://idm.swu.edu.cn/am/UI/Login"
+            "?realm=%2F&service=initService&goto="))
+        goto = url.split("goto=", 1)[1]
+        self.assertIn("redirect_uri%3D", goto)
+        self.assertNotIn(" ", url)
+
+    def test_looks_like_captcha_error(self):
+        self.assertTrue(swu_login._looks_like_captcha_error(
+            "提示 !验证码输入不正确 确定"))
+        self.assertTrue(swu_login._looks_like_captcha_error("验证码错误"))
+        self.assertFalse(swu_login._looks_like_captcha_error("账号或密码错误"))
+
+    def test_find_chrome_path_prefers_env(self):
+        with mock.patch.dict(os.environ, {"SWU_CHROME_PATH": "/opt/x/chrome"}), \
+             mock.patch.object(swu_login.os.path, "isfile", return_value=True):
+            self.assertEqual(swu_login.find_chrome_path(), "/opt/x/chrome")
+
+    def test_find_chrome_path_returns_empty_when_missing(self):
+        with mock.patch.dict(os.environ, {}, clear=True), \
+             mock.patch.object(swu_login.os.path, "isfile", return_value=False), \
+             mock.patch.object(swu_login.shutil, "which", return_value=None):
+            self.assertEqual(swu_login.find_chrome_path(), "")
+
 
 class TestBrowserNetwork(unittest.TestCase):
     def test_build_browser_args_injects_dns_mapping(self):

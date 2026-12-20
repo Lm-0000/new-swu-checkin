@@ -27,7 +27,9 @@ import base64
 import json
 import logging
 import os
+import shutil
 import socket
+import tempfile
 import time
 import urllib.parse
 from typing import Optional
@@ -398,16 +400,7 @@ def _open_login_page_direct(headless: bool, timeout_ms: int) -> dict:
         except Exception as exc:  # 浏览器未安装等
             raise LoginUnavailable(f"浏览器启动失败：{exc}") from exc
         try:
-            ctx = browser.new_context(
-                locale="zh-CN",
-                viewport={"width": 1280, "height": 900},
-                user_agent=DEFAULT_UA,
-            )
-            ctx.add_cookies([
-                {"name": name, "value": value,
-                 "domain": "uaaap.swu.edu.cn", "path": "/"}
-                for name, value in uaaap_cookies.items()
-            ])
+            ctx = _new_context(browser, cookies=uaaap_cookies)
             page = ctx.new_page()
             last_error: Optional[Exception] = None
             for attempt in range(2):
@@ -473,11 +466,7 @@ def _open_login_page_click(headless: bool, timeout_ms: int) -> dict:
         except Exception as exc:  # pragma: no cover
             raise LoginUnavailable(f"浏览器启动失败：{exc}") from exc
         try:
-            ctx = browser.new_context(
-                locale="zh-CN",
-                viewport={"width": 1280, "height": 900},
-                user_agent=DEFAULT_UA,
-            )
+            ctx = _new_context(browser)
             page = ctx.new_page()
             page.goto(CAS_ENTRY_URL, wait_until="domcontentloaded",
                       timeout=timeout_ms)
@@ -560,6 +549,475 @@ def _exchange_ticket(session: requests.Session, ticket: str) -> str:
     return str(token)
 
 
+def _new_context(browser, *, cookies: Optional[dict[str, str]] = None,
+                 cookie_domain: str = "uaaap.swu.edu.cn"):
+    """
+    建一个"版本自洽"的浏览器上下文。
+
+    为什么不能把 UA 写死：Playwright 自带的 Chromium 会随版本升级（实测已到
+    160），而写死的 Chrome/131 与引擎真实版本、以及 UA 里的 HeadlessChrome
+    标记都对不上，瑞数会直接按自动化流量处理（表现为页面空白 / HTTP 400）。
+    这里取真实 UA，只把 "HeadlessChrome" 换成 "Chrome"，并用 init script
+    让 JS 侧与请求头的 UA 保持一致。
+    """
+    probe = browser.new_context(locale="zh-CN",
+                                viewport={"width": 1280, "height": 900})
+    try:
+        page = probe.new_page()
+        page.goto("about:blank")
+        real_ua = page.evaluate("navigator.userAgent") or DEFAULT_UA
+    except Exception:  # pragma: no cover - 极端情况下退回默认 UA
+        real_ua = DEFAULT_UA
+    finally:
+        try:
+            probe.close()
+        except Exception:
+            pass
+    ua = real_ua.replace("HeadlessChrome", "Chrome")
+    ctx = browser.new_context(locale="zh-CN",
+                              viewport={"width": 1280, "height": 900},
+                              user_agent=ua)
+    ctx.add_init_script(
+        "Object.defineProperty(navigator, 'userAgent', {get: () => %r});" % ua)
+    if cookies:
+        ctx.add_cookies([
+            {"name": name, "value": value, "domain": cookie_domain, "path": "/"}
+            for name, value in cookies.items()
+        ])
+    return ctx
+
+
+CHROME_CANDIDATES = (
+    "/usr/bin/google-chrome",
+    "/usr/bin/google-chrome-stable",
+    "/usr/bin/chromium-browser",
+    "/usr/bin/chromium",
+    "/opt/google/chrome/chrome",
+    r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+    r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+)
+
+
+def find_chrome_path() -> str:
+    """
+    找一个"真实 Chrome"的可执行文件。
+
+    GitHub Actions 的 ubuntu-latest 自带 google-chrome，本地一般装在
+    Program Files；两者都不在时还能用 SWU_CHROME_PATH 显式指定。
+    """
+    env_path = (os.environ.get("SWU_CHROME_PATH") or "").strip()
+    if env_path and os.path.isfile(env_path):
+        return env_path
+    for path in CHROME_CANDIDATES:
+        if os.path.isfile(path):
+            return path
+    for name in ("google-chrome", "google-chrome-stable", "chromium",
+                 "chromium-browser", "chrome"):
+        found = shutil.which(name)
+        if found:
+            return found
+    return ""
+
+
+def _read_dp_token(dp) -> str:
+    """从 DrissionPage 当前页面读 localStorage/sessionStorage 里的 token。"""
+    try:
+        token = dp.run_js(
+            "return localStorage.getItem('access_token') "
+            "|| sessionStorage.getItem('access_token') || '';")
+    except Exception:
+        return ""
+    return str(token or "").strip()
+
+
+def _captcha_png_bytes(dp, *, timeout_s: float = 8.0) -> bytes:
+    """
+    取当前验证码的 PNG 字节。
+
+    提交失败后页面会重绘，`#kaptchaImage` 的节点常处于"已换掉/没加载完"
+    的状态，直接 save() 会报"该元素无可保存的内容"。这里改成在页面内用
+    canvas 把它画出来再取 dataURL（同源，允许），并且等到图片真正加载完。
+    """
+    script = """
+        var img = document.querySelector('#kaptchaImage');
+        if (!img || !img.complete || !img.naturalWidth) return '';
+        var c = document.createElement('canvas');
+        c.width = img.naturalWidth;
+        c.height = img.naturalHeight;
+        c.getContext('2d').drawImage(img, 0, 0);
+        return c.toDataURL('image/png');
+    """
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        try:
+            data_url = dp.run_js(script) or ""
+        except Exception:
+            data_url = ""
+        if data_url and "," in data_url:
+            return base64.b64decode(data_url.split(",", 1)[-1])
+        time.sleep(0.4)
+    return b""
+
+
+def _refresh_idm_captcha(dp) -> None:
+    """
+    在同一个登录页里换一张验证码（不重新加载页面）。
+
+    重新加载登录页会被瑞数判成异常（整页空白），而点验证码图片只会触发
+    页面自己的 getKaptcha()，代价小得多，是更接近真人的做法。
+    """
+    try:  # 验证码错误的提示是模态框，先关掉再点图
+        for sel in ("text:确定", ".layui-layer-btn0", "@value=确定"):
+            btn = dp.ele(sel, timeout=0.5)
+            if btn:
+                try:
+                    btn.click()
+                except Exception:
+                    pass
+                break
+        img = dp.ele("#kaptchaImage", timeout=5)
+        if img:
+            try:
+                img.click()  # 触发页面自己的 getKaptcha()
+            except Exception:
+                pass
+        else:
+            dp.run_js("getKaptcha && getKaptcha();")
+    except Exception:  # pragma: no cover - 换图失败就按原图重试
+        pass
+    time.sleep(1.5)
+
+
+def login_with_chrome(
+    username: str,
+    password: str,
+    *,
+    headless: bool = True,
+    max_captcha_attempts: int = 4,
+    token_wait_s: float = 25.0,
+) -> str:
+    """
+    策略 0（最稳）：用真实 Chrome（DrissionPage 驱动）直开 idm 登录页登录。
+
+    三个要点，缺一个就会失败（2026-12-20 实测）：
+      1. 真实 Chrome 而不是 Playwright 自带 Chromium —— 后者的 UA/版本指纹
+         与引擎不一致，瑞数会直接按自动化流量处理（页面空白 / HTTP 400）；
+      2. 直接打开 idm 登录页，跳过点「统一认证登录」触发的 uaaap 重载，
+         这一步现在常被拦成 400；
+      3. 登录 POST 由页面自己的 JS 提交，瑞数的 $_ts/动态参数天然带上，
+         不会像 requests 复刻表单那样被拦。
+    验证码识别错误只刷新验证码重试，绝不重试密码（避免累计错误次数）。
+    """
+    try:
+        from DrissionPage import ChromiumOptions, ChromiumPage
+    except ImportError as exc:
+        raise LoginUnavailable(
+            "缺少 DrissionPage，无法用真实 Chrome 登录；"
+            "请 pip install DrissionPage") from exc
+
+    chrome_path = find_chrome_path()
+    if not chrome_path:
+        raise LoginUnavailable(
+            "未找到 Chrome 可执行文件，无法用真实 Chrome 登录；"
+            "可用 SWU_CHROME_PATH 指定路径")
+
+    ocr = _require_ocr()
+    profile_dir = tempfile.mkdtemp(prefix="swu-chrome-")
+
+    co = ChromiumOptions()
+    try:
+        co.set_browser_path(chrome_path)
+    except Exception:  # pragma: no cover
+        log.warning("设置 Chrome 路径失败，交由 DrissionPage 自行查找")
+    if hasattr(co, "headless"):
+        co.headless(headless)
+    else:  # pragma: no cover - DrissionPage 3.x
+        co.set_headless(headless)
+    for arg in ("--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu",
+                "--disable-blink-features=AutomationControlled",
+                "--window-size=1280,900", "--disable-cache"):
+        co.set_argument(arg)
+    try:
+        co.set_user_data_path(profile_dir)
+    except Exception:  # pragma: no cover
+        pass
+
+    dp = ChromiumPage(co)
+    last_error = "未提交登录表单"
+    try:
+        # 只加载一次登录页：实测同一 IP 短时间内重新加载会被瑞数判成异常
+        # （整页空白），所以验证码识别错时只在**当前页面**换一张图重试。
+        for page_attempt in range(1, 3):
+            try:
+                uaaap_url, _ = _prepare_uaaap_session()
+            except LoginError as exc:
+                last_error = f"获取 uaaap 会话失败：{exc}"
+                log.warning(last_error)
+                time.sleep(5)
+                continue
+            login_url = _idm_login_url(uaaap_url)
+            dp.get(login_url)
+            if not dp.ele("#loginName", timeout=20):
+                last_error = "idm 登录页未渲染出登录框（疑似被瑞数拦截）"
+                log.warning("%s，冷却 %d 秒后重试", last_error, 60 * page_attempt)
+                time.sleep(60 * page_attempt)  # 越急着重试越被拦
+                continue
+
+            need_refill = True
+            for captcha_try in range(1, max_captcha_attempts + 1):
+                if need_refill:
+                    dp.ele("#loginName").clear().input(username)
+                    dp.ele("#password").clear().input(password)
+                    need_refill = False
+                if captcha_try > 1:
+                    _refresh_idm_captcha(dp)
+
+                img_path = os.path.join(profile_dir, "captcha.png")
+                try:
+                    raw = _captcha_png_bytes(dp)
+                    if not raw:
+                        last_error = "取不到验证码图片（可能被瑞数拦截或未加载完）"
+                        log.warning(last_error)
+                        time.sleep(1.0)
+                        continue
+                    with open(img_path, "wb") as fh:
+                        fh.write(raw)
+                    code = (ocr.classification(raw) or "").strip()
+                except Exception as exc:
+                    last_error = f"识别验证码失败：{exc}"
+                    log.warning(last_error)
+                    time.sleep(1.0)
+                    continue
+                if not code:
+                    log.warning("验证码识别为空，换一张")
+                    continue
+
+                try:
+                    cap = dp.ele("#validateCode", timeout=10)
+                    cap.clear()
+                    dp.actions.click(cap).type(code)
+                    dp.run_js(
+                        "var el=arguments[0];"
+                        "el.dispatchEvent(new Event('input',{bubbles:true}));"
+                        "el.dispatchEvent(new Event('change',{bubbles:true}));"
+                        "el.dispatchEvent(new Event('blur',{bubbles:true}));", cap)
+                    time.sleep(0.4)
+                    button = (dp.ele("@style=vertical-align: top;", timeout=3)
+                              or dp.ele(".btn.btn-default.blue", timeout=3)
+                              or dp.ele("tag:input@type=submit", timeout=3))
+                    if button:
+                        button.click()
+                    else:
+                        dp.run_js("butOnClick && butOnClick();")
+                except Exception as exc:
+                    last_error = f"提交表单失败：{exc}"
+                    log.warning(last_error)
+                    need_refill = True
+                    time.sleep(1.0)
+                    continue
+                time.sleep(2.0)
+
+                seen = ""
+                deadline = time.time() + token_wait_s
+                while time.time() < deadline:
+                    token = _read_dp_token(dp)
+                    if token and token != seen:
+                        seen = token
+                        if validate_token(token):
+                            log.info("统一认证自动登录成功（真实 Chrome 提交）")
+                            return token
+                    time.sleep(0.5)
+
+                try:
+                    body = dp.ele("tag:body").text or ""
+                except Exception:
+                    body = ""
+                hint = _login_page_hint(body)
+                if hint and ("密码" in hint or "锁定" in hint or "冻结" in hint):
+                    raise LoginError(
+                        f"统一认证登录失败：{hint}。请检查 SWU_USERNAME / "
+                        "SWU_PASSWORD；不要反复重试，以免账号被锁定。")
+                if _looks_like_captcha_error(body):
+                    last_error = f"验证码识别错误（第 {captcha_try} 次）"
+                    log.warning("%s，同一页面换图重试", last_error)
+                    time.sleep(1.5)
+                    continue
+
+                last_error = f"登录未成功：{hint or (body[:80] or '页面空白')}"
+                log.warning(last_error)
+                need_refill = True
+                break
+
+            if dp.ele("#loginName", timeout=2):
+                break  # 登录框还在，说明不是被拦，继续加载也没有意义
+            time.sleep(45)
+        raise LoginError(f"统一认证自动登录失败（真实 Chrome）：{last_error}")
+    finally:
+        try:
+            dp.quit()
+        except Exception:
+            pass
+        shutil.rmtree(profile_dir, ignore_errors=True)
+
+
+def _idm_login_url(uaaap_url: str) -> str:
+    """由 uaaap 登录页 URL 拼出 idm 用户名密码登录页地址。"""
+    auth_url = _idm_authorize_url(uaaap_url)
+    return (
+        IDM_LOGIN_URL
+        + "?realm=%2F&service=initService&goto="
+        + urllib.parse.quote(auth_url, safe="")
+    )
+
+
+CAPTCHA_ERROR_HINTS = ("验证码输入不正确", "验证码不正确", "验证码错误")
+
+
+def _looks_like_captcha_error(text: str) -> bool:
+    return any(kw in text for kw in CAPTCHA_ERROR_HINTS)
+
+
+def _portal_token(page) -> str:
+    """从门户页面读前端写入的 access_token（拿不到返回空串）。"""
+    try:
+        token = page.evaluate(
+            "() => localStorage.getItem('access_token') "
+            "|| sessionStorage.getItem('access_token') || ''")
+    except Exception:  # 页面可能已关闭/跨域
+        return ""
+    return str(token or "").strip()
+
+
+def login_with_idm_browser(
+    username: str,
+    password: str,
+    *,
+    headless: bool = True,
+    max_captcha_attempts: int = 4,
+    timeout_ms: int = 60000,
+) -> str:
+    """
+    策略 0（首选）：直接打开 idm 用户名密码登录页，在浏览器里原生填表提交。
+
+    为什么单独做一条路（2026-12-20 实测）：
+      · 点「统一认证登录」会让 uaaap 页面自身重载，这一步现在常被瑞数打成
+        HTTP 400（页面变空白），是无头环境下最主要的失败点；
+      · 直接打开 idm 登录页可以完全跳过这次重载，页面正常渲染登录框；
+      · 表单由页面自己的 JS 提交，瑞数需要的 $_ts/动态参数都在，
+        不会像"用 requests 提交同一份表单"那样被拦成 400；
+      · 验证码识别错误只刷新验证码重试，绝不重试密码（避免累计错误次数）。
+    """
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError as exc:  # pragma: no cover
+        raise LoginUnavailable(
+            "缺少 playwright，无法自动登录；"
+            "请 pip install playwright && python -m playwright install chromium"
+        ) from exc
+
+    ocr = _require_ocr()
+    uaaap_url, uaaap_cookies = _prepare_uaaap_session()
+    login_url = _idm_login_url(uaaap_url)
+    host_map = resolve_login_hosts()
+    last_error = "未能提交登录表单"
+
+    with sync_playwright() as p:
+        try:
+            browser = p.chromium.launch(
+                headless=headless,
+                ignore_default_args=["--enable-automation"],
+                args=build_browser_args(host_map),
+            )
+        except Exception as exc:  # pragma: no cover
+            raise LoginUnavailable(f"浏览器启动失败：{exc}") from exc
+        try:
+            ctx = _new_context(browser, cookies=uaaap_cookies)
+            page = ctx.new_page()
+            page.goto(login_url, wait_until="domcontentloaded",
+                      timeout=timeout_ms)
+            page.wait_for_selector("#loginName", state="attached",
+                                   timeout=timeout_ms)
+            time.sleep(LOGIN_SETTLE_SECONDS)  # 等瑞数脚本/验证码就绪
+
+            for attempt in range(1, max_captcha_attempts + 1):
+                page.fill("#loginName", username)
+                page.fill("#password", password)
+                captcha = page.locator("#kaptchaImage").first
+                try:
+                    captcha.wait_for(state="visible", timeout=15000)
+                except Exception as exc:
+                    last_error = f"验证码图片未出现：{exc}"
+                    log.warning(last_error)
+                    break
+                code = (ocr.classification(captcha.screenshot()) or "").strip()
+                if not code:
+                    log.warning("验证码识别为空，换一张重试")
+                    continue
+                page.fill("#validateCode", code)
+                time.sleep(0.3)
+                try:
+                    with page.expect_navigation(timeout=timeout_ms):
+                        page.press("#validateCode", "Enter")
+                except Exception:
+                    pass  # 未跳转说明登录被拒，下面按页面提示判断
+                time.sleep(1.5)
+
+                # 成功路径 A：已经落到门户，前端 JS 写入了 access_token
+                for _ in range(20):
+                    token = _portal_token(page)
+                    if token and validate_token(token):
+                        log.info("统一认证自动登录成功（浏览器内提交）")
+                        return token
+                    time.sleep(0.5)
+
+                # 成功路径 B：URL 里已经带上了 CAS 票据
+                ticket = _pick_ticket(page.url)
+                if ticket:
+                    session = new_session()
+                    session.cookies.update(
+                        {c["name"]: c["value"] for c in ctx.cookies()})
+                    session.headers.update({
+                        "User-Agent": page.evaluate("navigator.userAgent"),
+                        "Referer": "https://of.swu.edu.cn/",
+                    })
+                    token = _exchange_ticket(session, ticket)
+                    if validate_token(token):
+                        log.info("统一认证自动登录成功（票据换取）")
+                        return token
+                    last_error = "换到的 token 校验不通过"
+                    continue
+
+                try:
+                    body = page.evaluate(
+                        "() => document.body ? document.body.innerText : ''") or ""
+                except Exception:
+                    body = ""
+                hint = _login_page_hint(body)
+                if hint and ("密码" in hint or "锁定" in hint or "冻结" in hint):
+                    raise LoginError(
+                        f"统一认证登录失败：{hint}。请检查 SWU_USERNAME / "
+                        "SWU_PASSWORD；不要反复重试，以免账号被锁定。"
+                    )
+                last_error = f"登录未成功（第 {attempt} 次）：{hint or body[:80]!r}"
+                log.warning(last_error)
+                if _looks_like_captcha_error(body):
+                    # 只换验证码，不重试密码
+                    try:
+                        page.locator("#kaptchaImage").first.click()
+                    except Exception:
+                        pass
+                    time.sleep(1.2)
+                    continue
+                if page.locator("#loginName").count() == 0:
+                    break  # 页面已不在登录框，重试也没意义
+            raise LoginError(f"统一认证自动登录失败（浏览器内提交）：{last_error}")
+        finally:
+            try:
+                browser.close()
+            except Exception:
+                pass
+
+
 def login_with_cas_browser(
     username: str,
     password: str,
@@ -580,14 +1038,36 @@ def login_with_cas_browser(
     ocr = _require_ocr()
     last_error = ""
 
-    # 前两次用"点击统一认证"（正常路径），后面用"直连 idm"兜底
-    strategies = ["click", "click", "direct", "direct"]
+    # 首选"真实 Chrome 直开 idm 登录页"（最稳），其次 Playwright 同路径，
+    # 再退回"点统一认证按钮"，最后"直连 idm + requests 提交"。
+    strategies = ["chrome", "idm", "click", "direct"]
     for attempt in range(1, max_attempts + 1):
         strategy = strategies[min(attempt - 1, len(strategies) - 1)]
         if attempt > 1:
             time.sleep(5)  # 给瑞数/网关一点冷却时间
         log.info("统一认证自动登录：第 %d/%d 次尝试（策略 %s）",
                  attempt, max_attempts, strategy)
+        if strategy == "chrome":
+            try:
+                return login_with_chrome(username, password, headless=headless)
+            except LoginUnavailable as exc:
+                log.warning("%s，改用 Playwright 策略", exc)
+                last_error = str(exc)
+                continue
+            except LoginError as exc:
+                last_error = str(exc)
+                log.warning(last_error)
+                continue
+        if strategy == "idm":
+            try:
+                return login_with_idm_browser(
+                    username, password, headless=headless, timeout_ms=timeout_ms)
+            except LoginUnavailable:
+                raise
+            except LoginError as exc:
+                last_error = str(exc)
+                log.warning(last_error)
+                continue
         try:
             page_data = _open_login_page(headless, timeout_ms, strategy)
         except LoginUnavailable:

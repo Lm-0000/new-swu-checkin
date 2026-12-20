@@ -106,17 +106,24 @@ token 来源：统一认证自动登录，值：xxxx...xxxx
 
 ### 4.1 全自动（推荐）
 
-配好 `SWU_USERNAME` + `SWU_PASSWORD` 即可，程序每次先试 token，失效就自动走：
+配好 `SWU_USERNAME` + `SWU_PASSWORD` 即可，程序每次先试 token，失效就自动走下面这条策略链（**前面的失败才降级到后面**）：
 
-1. Playwright 打开统一认证页，**等瑞数脚本就绪（约 3 秒）**后点「统一认证登录」
-   → 进入 idm 账号密码页；若这一步被瑞数拦（HTTP 400），自动改用
-   「直连 idm 授权地址」的备用策略；
-2. 读取当次 DES 密钥 `#random`、验证码图片、Cookie 后**立刻关闭浏览器**；
-3. ddddocr 识别验证码 → `requests` POST 登录（`swu_des` 加密学号密码）；
-4. 跟 CAS 回调链取 `ticket=ST-...` → `exchange-token` 换 `fighter-auth-token`；
-5. 校验 token → 打卡。
+1. **真实 Chrome（DrissionPage）直开 idm 登录页**（默认首选）：用系统里的
+   google-chrome 打开 `https://idm.swu.edu.cn/am/UI/Login?goto=...`，
+   在页面里填表、由页面自己的 JS 提交登录，成功后读前端写入的
+   `access_token`。这样既跳过了"点统一认证触发 uaaap 重载"这一步
+   （现在常被瑞数拦成 400），也不会像 Playwright 自带 Chromium 那样
+   因 UA/版本指纹不一致被识别成自动化。
+2. **Playwright 同路径**：找不到 Chrome 或第 1 步失败时，用 Playwright
+   打开同一个 idm 登录页，同样在浏览器内提交；UA 由引擎真实版本推导
+   （`HeadlessChrome` → `Chrome`），并让 JS 与请求头保持一致。
+3. **点「统一认证登录」**：原路径，等瑞数脚本就绪后点击；
+4. **直连 idm 授权地址 + requests 提交**：最后的兜底（历史方案）。
 
-验证码识别错会换一张重试（默认 3 次）；服务端明确提示密码错误则立即停止，避免累计错误次数。
+前两步都是"浏览器内提交"，每次重试都会重新生成一次 uaaap 会话
+（登录跳转地址是一次性的，复用同一 URL 会被判异常返回空白页）。
+验证码识别错只换验证码重试，服务端明确提示密码错误则立即停止，
+避免累计错误次数。
 浏览器侧会用系统解析到的 IP 固定 `--host-resolver-rules`，规避 Runner 上
 Chromium 偶发的 `ERR_NAME_NOT_RESOLVED`。
 

@@ -1,4 +1,6 @@
 # 自动登录依赖（有 SWU_USERNAME + SWU_PASSWORD 时的主路径）
+# 真实 Chrome（DrissionPage 驱动）：首选策略，指纹最不容易被瑞数拦
+DrissionPage>=4.1
 playwright>=1.40
 ddddocr>=1.4.11
 # 只在用「平台本地密码」登录时才需要

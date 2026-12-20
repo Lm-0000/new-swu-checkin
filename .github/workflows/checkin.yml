@@ -23,7 +23,7 @@ concurrency:
 jobs:
   checkin:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     env:
       TZ: Asia/Shanghai
       PYTHONUNBUFFERED: "1"
@@ -78,6 +78,17 @@ jobs:
                   print(f"DNS {host} -> FAIL: {exc}")
           PY
 
+      - name: 浏览器自检
+        run: |
+          echo "chrome: $(command -v google-chrome || command -v google-chrome-stable || command -v chromium || echo none)"
+          python - <<'PY'
+          try:
+              import DrissionPage
+              print("DrissionPage 已安装", getattr(DrissionPage, "__version__", ""))
+          except Exception as exc:
+              print("DrissionPage 不可用:", exc)
+          PY
+
       - name: 执行打卡
         env:
           SWU_TOKEN: ${{ secrets.SWU_TOKEN }}
@@ -93,10 +104,11 @@ jobs:
           set +e
           python main.py
           code=$?
-          # 20=登录失败 21=token获取失败：多半是 Runner 侧 DNS/网络抖动，延迟重试一次
+          # 20=登录失败 21=token获取失败：多半是验证码识别错/瑞数限流，
+          # 必须等几分钟换一份干净会话再试（连续重试只会被拦得更狠）
           if [ "$code" -eq 20 ] || [ "$code" -eq 21 ]; then
-            echo "::warning::登录/token 获取失败（exit=$code），90 秒后重试一次"
-            sleep 90
+            echo "::warning::登录/token 获取失败（exit=$code），240 秒后重试一次"
+            sleep 240
             python main.py
             code=$?
           fi
