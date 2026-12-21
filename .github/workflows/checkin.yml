@@ -1,8 +1,7 @@
 name: SWU Auto Check-in
 
-# 不设置定时触发，仅支持手动触发和推送触发
 on:
-  workflow_dispatch:          # 手动触发（Actions 页面点击 Run workflow）
+  workflow_dispatch:
   push:
     branches: [ main, master ]
     paths:
@@ -24,22 +23,9 @@ jobs:
           python-version: '3.11'
           cache: 'pip'
 
-      - name: Install Chrome
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y wget gnupg
-          wget -q -O - https://dl-ssl.google.com/linux/linux_signing_key.pub \
-            | sudo gpg --dearmor -o /usr/share/keyrings/google-chrome.gpg
-          echo "deb [arch=amd64 signed-by=/usr/share/keyrings/google-chrome.gpg] \
-            http://dl.google.com/linux/chrome/deb/ stable main" \
-            | sudo tee /etc/apt/sources.list.d/google-chrome.list
-          sudo apt-get update
-          sudo apt-get install -y google-chrome-stable
-          google-chrome --version
-
       - name: Install system libraries
         run: |
-          # ddddocr / Chrome 无头运行所需依赖
+          sudo apt-get update
           sudo apt-get install -y \
             libgl1 libglib2.0-0 \
             libsm6 libxext6 libxrender1 \
