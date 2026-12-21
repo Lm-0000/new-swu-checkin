@@ -1,36 +1,19 @@
-# ===== Python =====
+# Python
 __pycache__/
-*.py[cod]
-*.egg-info/
+*.pyc
+*.pyo
 .venv/
-venv/
-venv312/
 env/
-.pytest_cache/
+*.egg-info/
 
-# ===== 凭据：绝对不能提交 =====
-.swu_token
-token.txt
-*.token
-env.sh
-.env
-.env.*
-browser_profile/
-.browser_profile/
-chrome_user_data/
-chrome_user_data_ci/
-**/.swu_token
-*.png.bak
-
-# 验证码临时图片
-images/
-captcha.png
-swu_captcha*.png
-
-# ===== 编辑器 / 系统 =====
+# IDE
 .idea/
 .vscode/
 *.swp
-*.log
+
+# 项目临时文件
+images/
+
+# 系统文件
 .DS_Store
 Thumbs.db
