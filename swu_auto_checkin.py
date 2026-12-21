@@ -32,6 +32,22 @@ CAPTCHA_IMG_PATH = os.path.join(CAPTCHA_IMG_DIR, 'captcha.png')
 TIMEOUT_PAGE_LOAD = 20
 TIMEOUT_API = 10
 
+
+# ==================== CI 环境判断 ====================
+def is_ci_environment() -> bool:
+    """
+    综合判断是否运行在 CI 环境，便于本地模拟测试。
+    - GitHub Actions 托管 Runner 会设置 GITHUB_ACTIONS=true
+    - 多数通用 CI 会设置 CI=true
+    - 本地可用 DP_FORCE_HEADLESS=1 强制开启无头
+    """
+    return (
+        os.environ.get('GITHUB_ACTIONS') == 'true'
+        or os.environ.get('CI') == 'true'
+        or os.environ.get('DP_FORCE_HEADLESS') == '1'
+    )
+
+
 # ==================== 工具函数（来自文件一） ====================
 def get_chrome_path() -> str:
     env_path = os.environ.get('CHROME_PATH')
@@ -47,11 +63,12 @@ def get_chrome_path() -> str:
     for path in possible_paths:
         if os.path.isfile(path):
             return path
-    for cmd in ('google-chrome', 'chrome'):
+    for cmd in ('google-chrome', 'chrome', 'chromium', 'chromium-browser'):
         chrome_cmd = shutil.which(cmd)
         if chrome_cmd:
             return str(chrome_cmd)
     raise RuntimeError("❌ 未找到 Chrome 浏览器")
+
 
 def remove_captcha_image() -> None:
     if os.path.exists(CAPTCHA_IMG_PATH):
@@ -64,13 +81,11 @@ def remove_captcha_image() -> None:
         except OSError:
             pass
 
-@contextmanager
-def browser_page(headless: bool = False) -> Generator[ChromiumPage, None, None]:
-    """创建浏览器页面（上下文管理器），用于自动登录时的临时使用，但为了返回page我们改用手动管理，
-       该函数保留仅供内部调用，实际登录函数会自行创建并返回page"""
+
+def _build_chrome_options(headless: bool = False) -> ChromiumOptions:
+    """集中构造 ChromiumOptions，避免 login 与 browser_page 两处重复"""
     chrome_path = get_chrome_path()
-    is_ci = os.environ.get('GITHUB_ACTIONS') == 'true'
-    use_headless = headless or is_ci
+    use_headless = headless or is_ci_environment()
     co = ChromiumOptions()
     co.set_browser_path(chrome_path)
     co.set_argument('--window-size=1920,1080')
@@ -86,6 +101,13 @@ def browser_page(headless: bool = False) -> Generator[ChromiumPage, None, None]:
             '--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
             'AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
         )
+    return co
+
+
+@contextmanager
+def browser_page(headless: bool = False) -> Generator[ChromiumPage, None, None]:
+    """创建浏览器页面（上下文管理器）"""
+    co = _build_chrome_options(headless)
     page = ChromiumPage(co)
     try:
         yield page
@@ -94,6 +116,7 @@ def browser_page(headless: bool = False) -> Generator[ChromiumPage, None, None]:
             page.quit()
         except Exception:
             pass
+
 
 def find_element(page: ChromiumPage, *selectors: Any, timeout: int = 3):
     for sel in selectors:
@@ -104,6 +127,7 @@ def find_element(page: ChromiumPage, *selectors: Any, timeout: int = 3):
         if el:
             return el
     return None
+
 
 def api_request(method: str, url: str, token: str,
                 params: Optional[dict] = None,
@@ -121,6 +145,7 @@ def api_request(method: str, url: str, token: str,
         return resp.json()
     except requests.RequestException as e:
         raise RuntimeError(f"API 请求失败: {e}") from e
+
 
 # ==================== 验证码识别（来自文件一） ====================
 def recognize_captcha(page: ChromiumPage, max_retries: int = 3) -> str:
@@ -151,6 +176,7 @@ def recognize_captcha(page: ChromiumPage, max_retries: int = 3) -> str:
             pass
         time.sleep(1)
     raise RuntimeError("❌ 验证码识别失败")
+
 
 # ==================== 登录辅助函数（来自文件一） ====================
 def _wait_for_login_redirect(page: ChromiumPage) -> Optional[str]:
@@ -191,6 +217,7 @@ def _wait_for_login_redirect(page: ChromiumPage) -> Optional[str]:
         time.sleep(0.2)
     return None
 
+
 def _handle_iframe(page: ChromiumPage) -> None:
     iframes = page.eles('tag:iframe', timeout=3)
     if iframes:
@@ -201,6 +228,7 @@ def _handle_iframe(page: ChromiumPage) -> None:
                 frame_method(iframes[0])
         except Exception as e:
             print(f"⚠️ 切换 iframe 失败: {e}")
+
 
 def _navigate_to_login(page: ChromiumPage) -> None:
     page.get(LOGIN_URL)
@@ -227,6 +255,7 @@ def _navigate_to_login(page: ChromiumPage) -> None:
         print("未找到统一认证按钮，直接访问基础登录页...")
         page.get(BASE_LOGIN_URL)
         time.sleep(2)
+
 
 def _fill_login_form(page: ChromiumPage, username: str, password: str) -> str:
     username_input = find_element(
@@ -279,6 +308,7 @@ def _fill_login_form(page: ChromiumPage, username: str, password: str) -> str:
     print("✅ 已输入验证码")
     return captcha_code
 
+
 def _click_login_button(page: ChromiumPage) -> None:
     login_btn = find_element(
         page,
@@ -296,34 +326,17 @@ def _click_login_button(page: ChromiumPage) -> None:
     if error_msgs:
         raise RuntimeError(f"登录失败: {error_msgs[0].text}")
 
-# ==================== 登录主函数（修改为返回 page 和 token） ====================
+
+# ==================== 登录主函数（返回 page 和 token） ====================
 def login_and_get_page(username: str, password: str, headless: bool = False) -> Tuple[ChromiumPage, str]:
     """
-    使用文件一的登录逻辑，但返回浏览器页面对象和 token
-    调用者需负责最终关闭 page
+    使用文件一的登录逻辑，返回浏览器页面对象和 token。
+    调用者需负责最终关闭 page。
     """
     last_exception = None
     for attempt in range(1, MAX_RETRIES + 1):
         print(f"\n--- 第 {attempt} 次尝试登录 ---")
-        # 创建浏览器（手动管理，不用上下文）
-        chrome_path = get_chrome_path()
-        is_ci = os.environ.get('GITHUB_ACTIONS') == 'true'
-        use_headless = headless or is_ci
-        co = ChromiumOptions()
-        co.set_browser_path(chrome_path)
-        co.set_argument('--window-size=1920,1080')
-        co.set_argument('--no-sandbox')
-        co.set_argument('--disable-gpu')
-        co.set_argument('--disable-dev-shm-usage')
-        co.set_argument('--disable-cache')
-        co.set_argument('--disable-application-cache')
-        if use_headless:
-            co.set_argument('--headless=new')
-            co.set_argument('--disable-blink-features=AutomationControlled')
-            co.set_argument(
-                '--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
-                'AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
-            )
+        co = _build_chrome_options(headless)
         page = ChromiumPage(co)
         try:
             _navigate_to_login(page)
@@ -337,7 +350,6 @@ def login_and_get_page(username: str, password: str, headless: bool = False) -> 
             token = _wait_for_login_redirect(page)
             if token:
                 remove_captcha_image()
-                # 成功，返回 page 和 token
                 return page, token
             raise RuntimeError("获取 token 超时或无效")
         except Exception as e:
@@ -354,6 +366,7 @@ def login_and_get_page(username: str, password: str, headless: bool = False) -> 
             time.sleep(2)
     raise RuntimeError(f"登录失败，已重试 {MAX_RETRIES} 次。") from last_exception
 
+
 # ==================== 任务查询和学号获取（来自文件一） ====================
 def get_today_task(token: str) -> dict:
     """获取今日打卡任务，返回任务字典（可能为空）"""
@@ -361,18 +374,15 @@ def get_today_task(token: str) -> dict:
     records = result.get("data", {}).get("records", [])
     return records[0] if records else {}
 
+
 def get_student_id(token: str) -> str:
     result = api_request('GET', API_USER_URL, token)
     return result["data"]["subject"]["username"]
 
-# ==================== 打卡模块（来自文件二，使用浏览器 fetch） ====================
+
+# ==================== 打卡方式1：浏览器 fetch 提交（来自文件一） ====================
 def checkin_with_page(page: ChromiumPage, token: str) -> Tuple[bool, str]:
-    """
-    使用浏览器页面提交打卡（全程同一浏览器会话）
-    返回 (成功与否, 消息)
-    """
     try:
-        # 确保页面在 of.swu.edu.cn 域下
         print("正在导航到 of.swu.edu.cn 以建立同源环境...")
         page.get('https://of.swu.edu.cn')
         time.sleep(1)
@@ -407,7 +417,7 @@ def checkin_with_page(page: ChromiumPage, token: str) -> Tuple[bool, str]:
             "formId": formid,
             "tsrq": time.strftime("%Y-%m-%d"),
             "xh": student_id,
-            "qdsj": CHECKIN_TIME_RANGE,       # 固定时间，不随机
+            "qdsj": CHECKIN_TIME_RANGE,
         }
 
         js_code = f'''
@@ -439,7 +449,8 @@ def checkin_with_page(page: ChromiumPage, token: str) -> Tuple[bool, str]:
         print(f"❌ {msg}")
         return False, msg
 
-# ==================== 备用打卡（requests，来自文件二） ====================
+
+# ==================== 打卡方式2（备用1）：api_request json= 方式（来自文件一） ====================
 def checkin_with_requests(token: str) -> Tuple[bool, str]:
     try:
         task = get_today_task(token)
@@ -464,12 +475,72 @@ def checkin_with_requests(token: str) -> Tuple[bool, str]:
     except Exception as e:
         return False, f"异常: {e}"
 
+
+# ==================== 打卡方式3（备用2）：文件二原版 data=json.dumps 方式 ====================
+def checkin_with_requests_legacy(token: str) -> Tuple[bool, str]:
+    """
+    完全对应文件二的 checkin 逻辑：
+      - 使用 requests 直接构造请求
+      - 使用 data=json.dumps(payload) 而非 json= 方式提交
+    作为第 3 级降级策略，可绕过某些对 Content-Type / body 格式敏感的网关行为。
+    """
+    try:
+        task = get_today_task(token)
+        if not task:
+            return True, "今日无打卡任务"
+        if task.get("qdzt") == "已签到":
+            return True, "今日已签到，无需重复"
+
+        student_id = get_student_id(token)
+        print(f"当前用户学号(legacy): {student_id}")
+
+        formid = task["formId"]
+        record_id = task["id"]
+        url = "https://of.swu.edu.cn/gateway/fighter-baida/api/form-instance/save"
+        params = {"formId": formid, "isSubmitProcess": False}
+        headers = {
+            "fighter-auth-token": token,
+            "Content-Type": "application/json;charset=UTF-8"
+        }
+        payload = {
+            "id": record_id,
+            "formId": formid,
+            "tsrq": time.strftime("%Y-%m-%d"),
+            "xh": student_id,
+            "qdsj": CHECKIN_TIME_RANGE,
+        }
+
+        resp = requests.post(
+            url,
+            headers=headers,
+            params=params,
+            data=json.dumps(payload),
+            timeout=TIMEOUT_API,
+        )
+        resp.raise_for_status()
+        result = resp.json()
+        if result.get("code") == 200 and result.get("data"):
+            return True, "打卡成功！(legacy)"
+        return False, f"打卡失败: {result.get('msg', '未知错误')}"
+    except Exception as e:
+        return False, f"异常: {e}"
+
+
 # ==================== 主程序 ====================
 def main():
-    parser = argparse.ArgumentParser(description='西南大学自动打卡（合并版）')
-    parser.add_argument('--no-headless', action='store_true', help='禁用无头模式')
+    parser = argparse.ArgumentParser(description='西南大学自动打卡（合并版，适配 GitHub Actions）')
+    parser.add_argument('--no-headless', action='store_true', help='禁用无头模式（仅本地调试时使用）')
     args = parser.parse_args()
+    # 默认无头；CI 环境自动无头（is_ci_environment 判断），本地可通过 --no-headless 强制显示窗口
     headless_mode = not args.no_headless
+
+    # 打印运行环境，便于排查
+    print("=" * 60)
+    print(f"运行环境: {'CI/无头' if (headless_mode or is_ci_environment()) else '本地/有头'}")
+    print(f"GITHUB_ACTIONS={os.environ.get('GITHUB_ACTIONS')} "
+          f"CI={os.environ.get('CI')} "
+          f"DP_FORCE_HEADLESS={os.environ.get('DP_FORCE_HEADLESS')}")
+    print("=" * 60)
 
     username = os.environ.get('SWU_USERNAME')
     password = os.environ.get('SWU_PASSWORD')
@@ -501,15 +572,19 @@ def main():
     success = False
     reason = ""
 
+    # 三级降级策略
     if page is not None:
-        # 优先使用浏览器打卡
         success, reason = checkin_with_page(page, token)
         if not success:
             print(f"⚠️ 浏览器打卡失败（{reason}），切换到 requests 备用方式...")
             success, reason = checkin_with_requests(token)
     else:
-        # 手动 token 时直接使用 requests 方式
         success, reason = checkin_with_requests(token)
+
+    # 备用2：文件二原版 requests 方式
+    if not success:
+        print(f"⚠️ requests 方式失败（{reason}），切换到文件二原版 requests 方式...")
+        success, reason = checkin_with_requests_legacy(token)
 
     # 清理浏览器资源
     if page:
@@ -525,6 +600,7 @@ def main():
     else:
         print(f"❌ 打卡失败：{reason}")
         sys.exit(1)
+
 
 if __name__ == "__main__":
     main()
