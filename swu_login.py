@@ -774,6 +774,10 @@ def _click_unified_entry(dp, *, settle: float = LOGIN_SETTLE_SECONDS,
     跳转地址是瑞数脚本（/cas/tac/load.js 里的 _goLogin）在点击时动态生成的，
     所以这条路的会话服务端认；手工拼 idm 地址虽然也能渲染出表单，
     但提交时验证码怎么填都会被判"验证码输入不正确"。
+
+    runner 上这一步偶尔会被拦（点完停在 uaaap，或整页空白），所以：
+      · 先移动几次鼠标再点，避免"凭空出现的一次点击"被判定为非人类；
+      · 点完没跳转就再点一次，最后用页面自己的 _goLogin() 兜底。
     """
     btn = None
     deadline = time.time() + timeout
@@ -785,20 +789,49 @@ def _click_unified_entry(dp, *, settle: float = LOGIN_SETTLE_SECONDS,
         time.sleep(0.5)
     if not btn:
         return False
+
     time.sleep(settle)  # 等瑞数脚本就绪，点太早下一页会被打成 400
-    try:
-        btn.click()
-    except Exception:  # pragma: no cover - 点击失败就直接调页面函数
+
+    for approach in ("mouse", "mouse", "js"):
         try:
-            dp.run_js("_goLogin && _goLogin();")
-        except Exception:
-            return False
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        if dp.ele("#loginName", timeout=1):
-            return True
-        time.sleep(0.5)
+            if approach == "mouse":
+                _human_like_move(dp, btn)
+                btn.click()
+            else:
+                dp.run_js("_goLogin && _goLogin();")
+        except Exception:  # pragma: no cover - 点击失败就换下一种
+            log.debug("点击统一认证入口失败（%s）", approach)
+        deadline = time.time() + min(timeout, 20.0)
+        while time.time() < deadline:
+            if dp.ele("#loginName", timeout=1):
+                return True
+            time.sleep(0.5)
+        # 被拦后页面可能已经变空白，重新打开入口再试
+        if not dp.ele("div.loginMethd", timeout=2):
+            dp.get(CAS_ENTRY_URL)
+            time.sleep(2.0)
+            btn = (dp.ele("@src=img/unified_button.png", timeout=5)
+                   or dp.ele("div.loginMethd", timeout=5))
+            if not btn:
+                break
     return False
+
+
+def _human_like_move(dp, elem, *, steps: int = 4) -> None:
+    """把鼠标分几步移到目标元素上，模拟真人移动轨迹。"""
+    try:
+        box = elem.rect.location
+        size = elem.rect.size
+        target_x = box[0] + size[0] / 2
+        target_y = box[1] + size[1] / 2
+        start_x, start_y = target_x - 180, target_y - 120
+        for i in range(1, steps + 1):
+            x = start_x + (target_x - start_x) * i / steps
+            y = start_y + (target_y - start_y) * i / steps
+            dp.actions.move_to((int(x), int(y)))
+            time.sleep(0.12)
+    except Exception:  # pragma: no cover - 移动失败不影响点击
+        pass
 
 
 def login_with_chrome(
