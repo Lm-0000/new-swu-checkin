@@ -1,131 +1,57 @@
-name: SWU 自动打卡
+name: SWU Auto Check-in
 
-# 触发方式说明（与 cron-job.org 配合）：
-#   · 主定时由 cron-job.org 通过 workflow_dispatch 调用本工作流
-#     （POST /repos/<user>/<repo>/actions/workflows/checkin.yml/dispatches，
-#       body {"ref":"main"}，返回 204 即成功）；
-#   · 仓库内只保留一个兜底 schedule（22:40 北京），防止外部触发偶发失效；
-#   · 脚本是幂等的：同一天多次触发，第一次之后都会返回「今日已签到」。
-
+# 不设置定时触发，仅支持手动触发和推送触发
 on:
-  # 兜底自检：UTC 14:40 = 北京 22:40（仍在 21:00-23:30 窗口内）
-  schedule:
-    - cron: '40 14 * * *'
-  workflow_dispatch:
-
-permissions:
-  contents: read
-
-concurrency:
-  group: swu-checkin
-  cancel-in-progress: false
+  workflow_dispatch:          # 手动触发（Actions 页面点击 Run workflow）
+  push:
+    branches: [ main, master ]
+    paths:
+      - '*.py'
+      - '.github/workflows/checkin.yml'
 
 jobs:
   checkin:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
-    env:
-      TZ: Asia/Shanghai
-      PYTHONUNBUFFERED: "1"
-      PYTHONIOENCODING: utf-8
+    timeout-minutes: 15
 
     steps:
-      - name: 拉取代码
+      - name: Checkout
         uses: actions/checkout@v4
 
-      - name: 准备 Python
+      - name: Setup Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-          cache: pip
+          cache: 'pip'
 
-      - name: 安装依赖
+      - name: Install Chrome
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y wget gnupg
+          wget -q -O - https://dl-ssl.google.com/linux/linux_signing_key.pub \
+            | sudo gpg --dearmor -o /usr/share/keyrings/google-chrome.gpg
+          echo "deb [arch=amd64 signed-by=/usr/share/keyrings/google-chrome.gpg] \
+            http://dl.google.com/linux/chrome/deb/ stable main" \
+            | sudo tee /etc/apt/sources.list.d/google-chrome.list
+          sudo apt-get update
+          sudo apt-get install -y google-chrome-stable
+          google-chrome --version
+
+      - name: Install system libraries
+        run: |
+          # ddddocr / Chrome 无头运行所需依赖
+          sudo apt-get install -y \
+            libgl1 libglib2.0-0 \
+            libsm6 libxext6 libxrender1 \
+            fonts-noto-cjk
+
+      - name: Install Python dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt -r requirements-login.txt
+          pip install ddddocr DrissionPage requests
 
-      # 缓存 Chromium，外部高频触发时省掉 ~130MB 下载
-      - name: 缓存 Playwright 浏览器
-        uses: actions/cache@v4
-        with:
-          path: ~/.cache/ms-playwright
-          key: pw-${{ runner.os }}-${{ hashFiles('requirements-login.txt') }}
-
-      - name: 安装 Chromium（统一认证自动登录用）
-        run: python -m playwright install --with-deps chromium
-
-      # token 只有几小时寿命：同一晚的第二、三次触发直接复用上一次登录的 token，
-      # 避免重复登录（少一次瑞数/验证码/DNS 风险）。跨天失效会自动重新登录。
-      - name: 恢复 token 缓存
-        uses: actions/cache@v4
-        with:
-          path: .swu_token
-          key: swu-token-${{ github.run_id }}
-          restore-keys: |
-            swu-token-
-
-      - name: 离线自检
-        run: python -m unittest discover -s tests -v
-
-      - name: 网络自检
-        run: |
-          python - <<'PY'
-          import socket
-          for host in ("of.swu.edu.cn", "uaaap.swu.edu.cn", "idm.swu.edu.cn"):
-              try:
-                  print(f"DNS {host} -> {socket.gethostbyname(host)}")
-              except Exception as exc:
-                  print(f"DNS {host} -> FAIL: {exc}")
-          PY
-
-      - name: 浏览器自检
-        run: |
-          echo "chrome: $(command -v google-chrome || command -v google-chrome-stable || command -v chromium || echo none)"
-          python - <<'PY'
-          try:
-              import DrissionPage
-              print("DrissionPage 已安装", getattr(DrissionPage, "__version__", ""))
-          except Exception as exc:
-              print("DrissionPage 不可用:", exc)
-          PY
-
-      - name: 执行打卡
+      - name: Run check-in
         env:
-          SWU_TOKEN: ${{ secrets.SWU_TOKEN }}
           SWU_USERNAME: ${{ secrets.SWU_USERNAME }}
           SWU_PASSWORD: ${{ secrets.SWU_PASSWORD }}
-          SWU_PLATFORM_PASSWORD: ${{ secrets.SWU_PLATFORM_PASSWORD }}
-          SWU_CHECKIN_WINDOW: ${{ vars.SWU_CHECKIN_WINDOW }}
-          SWU_STRICT_WINDOW: ${{ vars.SWU_STRICT_WINDOW }}
-          # 配了 GH_PAT 时，自动登录拿到的新 token 会写回 Secret SWU_TOKEN
-          GH_PAT: ${{ secrets.GH_PAT }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          set +e
-          python check-in.py
-          code=$?
-          # 20=登录失败 21=token获取失败：多半是验证码识别错/瑞数限流，
-          # 必须等几分钟换一份干净会话再试（连续重试只会被拦得更狠）
-          if [ "$code" -eq 20 ] || [ "$code" -eq 21 ]; then
-            echo "::warning::登录/token 获取失败（exit=$code），240 秒后重试一次"
-            sleep 240
-            python check-in.py
-            code=$?
-          fi
-          exit "$code"
-
-      - name: 记录触发来源
-        if: always()
-        run: |
-          {
-            echo ""
-            echo "---"
-            echo "- 触发方式：\`${{ github.event_name }}\`"
-            echo "- 触发者：\`${{ github.actor }}\`"
-            echo "- 提交：\`${GITHUB_SHA::7}\`"
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: 汇总
-        if: always()
-        run: |
-          echo "运行结果见上方 Summary；本地/外部通知可解析日志末尾的 RESULT= 行。" >> "$GITHUB_STEP_SUMMARY"
+        run: python checkin.py
