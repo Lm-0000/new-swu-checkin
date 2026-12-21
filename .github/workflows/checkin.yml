@@ -102,14 +102,14 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           set +e
-          python main.py
+          python check-in.py
           code=$?
           # 20=登录失败 21=token获取失败：多半是验证码识别错/瑞数限流，
           # 必须等几分钟换一份干净会话再试（连续重试只会被拦得更狠）
           if [ "$code" -eq 20 ] || [ "$code" -eq 21 ]; then
             echo "::warning::登录/token 获取失败（exit=$code），240 秒后重试一次"
             sleep 240
-            python main.py
+            python check-in.py
             code=$?
           fi
           exit "$code"
