@@ -1,7 +1,5 @@
 name: SWU 今日打卡
 
-# 不设 schedule：只保留 workflow_dispatch 手动触发
-# 需要定时时取消下面三行注释（时间为 UTC，13/14/15 点 = 北京 21/22/23 点）
 on:
   # schedule:
   #   - cron: '0 13 * * *'
@@ -14,23 +12,8 @@ on:
         required: false
         type: boolean
         default: false
-      lng:
-        description: '提交经度'
-        required: false
-        type: string
-        default: '106.429778'
-      lat:
-        description: '提交纬度'
-        required: false
-        type: string
-        default: '29.831857'
-      addr:
-        description: '提交地址'
-        required: false
-        type: string
-        default: '橘园13舍'
       dddm:
-        description: '点位编号（留空自动从 DD_LIST 匹配）'
+        description: '点位编号（留空自动匹配；位置坐标从 Secrets 读取）'
         required: false
         type: string
         default: ''
@@ -74,22 +57,31 @@ jobs:
         env:
           SWU_USERNAME: ${{ secrets.SWU_USERNAME }}
           SWU_PASSWORD: ${{ secrets.SWU_PASSWORD }}
+          SWU_LNG: ${{ secrets.SWU_LNG }}
+          SWU_LAT: ${{ secrets.SWU_LAT }}
+          SWU_ADDR: ${{ secrets.SWU_ADDR }}
         run: |
           echo "SWU_USERNAME: $([ -z "$SWU_USERNAME" ] && echo 'EMPTY' || echo "OK (len=${#SWU_USERNAME})")"
           echo "SWU_PASSWORD: $([ -z "$SWU_PASSWORD" ] && echo 'EMPTY' || echo "OK (len=${#SWU_PASSWORD})")"
+          echo "SWU_LNG: $([ -z "$SWU_LNG" ] && echo 'EMPTY' || echo 'OK')"
+          echo "SWU_LAT: $([ -z "$SWU_LAT" ] && echo 'EMPTY' || echo 'OK')"
+          echo "SWU_ADDR: $([ -z "$SWU_ADDR" ] && echo 'EMPTY' || echo 'OK')"
 
       - name: 运行打卡
         env:
           SWU_USERNAME: ${{ secrets.SWU_USERNAME }}
           SWU_PASSWORD: ${{ secrets.SWU_PASSWORD }}
+          SWU_LNG: ${{ secrets.SWU_LNG }}
+          SWU_LAT: ${{ secrets.SWU_LAT }}
+          SWU_ADDR: ${{ secrets.SWU_ADDR }}
           DRY_RUN: ${{ inputs.dry_run }}
-          LNG: ${{ inputs.lng || '106.429778' }}
-          LAT: ${{ inputs.lat || '29.831857' }}
-          ADDR: ${{ inputs.addr || '橘园13舍' }}
           DDDM: ${{ inputs.dddm }}
         run: |
+          echo "::add-mask::$SWU_LNG"
+          echo "::add-mask::$SWU_LAT"
+          echo "::add-mask::$SWU_ADDR"
+
           ARGS="--headless --profile /tmp/swu_profile --out state.json"
-          ARGS="$ARGS --lng $LNG --lat $LAT --addr $ADDR"
           if [ -n "$DDDM" ]; then
             ARGS="$ARGS --dddm $DDDM"
           fi
@@ -104,7 +96,7 @@ jobs:
           set -e
           echo "退出码: $EXIT_CODE"
 
-          echo "----- state.json -----"
+          echo "----- state.json (已脱敏) -----"
           cat state.json 2>/dev/null || echo "(无 state.json)"
           exit $EXIT_CODE
 
