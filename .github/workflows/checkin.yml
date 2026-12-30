@@ -1,34 +1,118 @@
-name: SWU Daily Checkin
+name: SWU 今日打卡
 
+# ⚠️ 只保留手动触发，不设 cron 定时
+# 原因：
+#   1. GitHub runner 是境外 Azure IP，服务端若做 IP-坐标比对，定时无人值守跑风险大
+#   2. 固定坐标 + 境外 IP + 无头三重特征叠加，主动手动触发更可控
+# 需要定时的话，取消下面 schedule 段的注释即可
 on:
+  # schedule:
+  #   - cron: '0 13 * * *'   # 北京时间 21:00
+  #   - cron: '0 14 * * *'   # 北京时间 22:00
+  #   - cron: '0 15 * * *'   # 北京时间 23:00
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: '只读查询（不提交）'
+        required: false
+        type: boolean
+        default: false
+      lng:
+        description: '提交经度（默认橘园13舍）'
+        required: false
+        type: string
+        default: '106.429778'
+      lat:
+        description: '提交纬度（默认橘园13舍）'
+        required: false
+        type: string
+        default: '29.831857'
+      addr:
+        description: '提交地址（默认橘园13舍）'
+        required: false
+        type: string
+        default: '橘园13舍'
+      dddm:
+        description: '指定点位编号（留空自动从 DD_LIST 匹配）'
+        required: false
+        type: string
+        default: ''
+
+concurrency:
+  group: swu-checkin
+  cancel-in-progress: false
 
 jobs:
   checkin:
     runs-on: ubuntu-latest
-    env:
-      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+    timeout-minutes: 15
+
     steps:
-      - name: Checkout repository
+      - name: 检出仓库
         uses: actions/checkout@v4
 
-      - name: Setup Chrome
-        id: setup-chrome
-        uses: browser-actions/setup-chrome@v1
-        with:
-          chrome-version: '115'
-
-      - name: Set up Python
+      - name: 设置 Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
 
-      - name: Install dependencies
-        run: pip install -r requirements.txt
+      - name: 安装依赖
+        run: |
+          python -m pip install --upgrade pip
+          pip install DrissionPage ddddocr
+          # ddddocr 依赖 opencv；GitHub runner 无 GUI，用 headless 版本避免 libGL 报错
+          pip install opencv-python-headless
 
-      - name: Run checkin script
+      - name: 确认 Chrome
+        run: |
+          if ! command -v google-chrome; then
+            sudo apt-get update
+            sudo apt-get install -y google-chrome-stable
+          fi
+          google-chrome --version
+
+      - name: 诊断环境变量
         env:
           SWU_USERNAME: ${{ secrets.SWU_USERNAME }}
           SWU_PASSWORD: ${{ secrets.SWU_PASSWORD }}
-          CHROME_PATH: ${{ steps.setup-chrome.outputs.chrome-path }}
-        run: python swu_auto_checkin.py
+        run: |
+          echo "SWU_USERNAME: $([ -z "$SWU_USERNAME" ] && echo 'EMPTY' || echo "OK (len=${#SWU_USERNAME})")"
+          echo "SWU_PASSWORD: $([ -z "$SWU_PASSWORD" ] && echo 'EMPTY' || echo "OK (len=${#SWU_PASSWORD})")"
+
+      - name: 运行打卡
+        env:
+          SWU_USERNAME: ${{ secrets.SWU_USERNAME }}
+          SWU_PASSWORD: ${{ secrets.SWU_PASSWORD }}
+        run: |
+          # 按实际仓库路径调整；下面假设脚本在 打卡/打卡2/无头.py
+          SCRIPT="打卡/打卡2/无头.py"
+
+          ARGS="--headless --profile /tmp/swu_profile --out state.json"
+          ARGS="$ARGS --lng ${{ inputs.lng }} --lat ${{ inputs.lat }} --addr ${{ inputs.addr }}"
+
+          if [ -n "${{ inputs.dddm }}" ]; then
+            ARGS="$ARGS --dddm ${{ inputs.dddm }}"
+          fi
+
+          if [ "${{ inputs.dry_run }}" = "true" ]; then
+            ARGS="$ARGS --dry-run"
+          fi
+
+          echo "运行: python $SCRIPT $ARGS"
+          set +e
+          python "$SCRIPT" $ARGS
+          EXIT_CODE=$?
+          set -e
+          echo "退出码: $EXIT_CODE"
+
+          echo "----- state.json -----"
+          cat state.json 2>/dev/null || echo "(无 state.json)"
+          exit $EXIT_CODE
+
+      - name: 上传状态 JSON
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: checkin-state
+          path: state.json
+          if-no-files-found: ignore
