@@ -1,606 +1,820 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
+"""
+西南大学新版「今日签到」定位打卡（ehallxgdt.swu.edu.cn/xsfwdt/sys/swmcqdkappswu）
+单文件整合版：自动登录（DrissionPage + ddddocr 双模型验证码）+ 查询 + 直接提交 + 回查。
+支持无头模式（--headless），用于 GitHub Actions 等无 GUI 环境。
+"""
 
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import logging
+import math
 import os
+import shutil
 import sys
 import time
-import json
-import argparse
-import shutil
-from typing import Tuple, Generator, Optional, Any
-from contextlib import contextmanager
+from datetime import datetime
+from pathlib import Path
+from urllib.parse import urlsplit
 
-import requests
-import ddddocr
-from DrissionPage import ChromiumPage, ChromiumOptions
+from DrissionPage import ChromiumOptions, ChromiumPage
+from DrissionPage.errors import BaseError as DrissionError
 
-# ==================== 配置常量 ====================
-MANUAL_TOKEN = ""
-CHECKIN_TIME_RANGE = ["21:00", "23:30"]          # 固定时间，不随机
-MAX_RETRIES = 3
-LOGIN_URL = (
-    'https://of.swu.edu.cn/cas/oauth/login/SWU_CAS2_FEDERAL'
-    '?service=https%3A%2F%2Fof.swu.edu.cn%2Fgateway%2Ffighter-middle%2Fapi%2Fintegrate%2Fuaap%2Fcas%2Fresolve-cas-return'
-    '%3Fnext%3Dhttps%253A%252F%252Fof.swu.edu.cn%252F%2523%252FcasLogin%253Ffrom%253D%25252FappCenter'
+log = logging.getLogger("swu.checkin")
+
+# 脚本在仓库根目录，所以 ROOT 是脚本所在目录本身
+ROOT = Path(__file__).resolve().parent
+TARGET = "https://ehallxgdt.swu.edu.cn/xsfwdt/sys/swmcqdkappswu/*default/index.do"
+TARGET_URL = TARGET
+DEFAULT_PROFILE = ".browser_profile_dp"
+DEFAULT_PROFILE_PATH = ROOT / DEFAULT_PROFILE
+
+# ============ 固定提交位置（直接构造 addKqInfo.do 用）============
+FIXED_LNG = "106.429778"
+FIXED_LAT = "29.831857"
+FIXED_ADDR = "橘园13舍"
+
+BROWSER_ARGS = (
+    "--no-sandbox",
+    "--disable-dev-shm-usage",
+    "--disable-gpu",
+    "--disable-blink-features=AutomationControlled",
+    "--window-size=1280,900",
+    "--disable-cache",
 )
-BASE_LOGIN_URL = 'https://idm.swu.edu.cn/am/UI/Login'
-API_USER_URL = 'https://of.swu.edu.cn/gateway/fighter-middle/api/auth/user?appType=fighter-portal'
-API_TASK_URL = 'https://of.swu.edu.cn/gateway/fighter-baida/api/cqtj/getTransitionByToday'
-API_CHECKIN_URL = 'https://of.swu.edu.cn/gateway/fighter-baida/api/form-instance/save'
-CAPTCHA_IMG_DIR = 'images'
-CAPTCHA_IMG_PATH = os.path.join(CAPTCHA_IMG_DIR, 'captcha.png')
-TIMEOUT_PAGE_LOAD = 20
-TIMEOUT_API = 10
+HEADLESS_UA = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+CHROME_CANDIDATES = (
+    "/opt/google/chrome/chrome",
+    "/usr/bin/google-chrome",
+    "/usr/bin/google-chrome-stable",
+    r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+    r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+)
+CAPTCHA_ERROR_HINTS = ("验证码输入不正确", "验证码不正确", "验证码错误")
+MIN_CAPTCHA_CONFIDENCE = 0.85
+MAX_CAPTCHA_READS = 12
+
+APP_READY_JS = """(async () => {
+  try {
+    const r = await fetch(
+      '/xsfwdt/sys/swmcqdkappswu/MobileJrqdController/getKqInfo.do',
+      {method: 'POST', credentials: 'include',
+       headers: {'Content-Type': 'application/x-www-form-urlencoded'},
+       body: 'data=%7B%7D'});
+    const j = await r.json();
+    return r.status === 200 && j.code === '0';
+  } catch (e) {
+    return false;
+  }
+})()"""
+
+CAPTCHA_JS = """
+    var img = document.querySelector('#kaptchaImage');
+    if (!img || !img.complete || !img.naturalWidth) return '';
+    var c = document.createElement('canvas');
+    c.width = img.naturalWidth;
+    c.height = img.naturalHeight;
+    c.getContext('2d').drawImage(img, 0, 0);
+    return c.toDataURL('image/png');
+"""
+
+GET_KQ_JS = """(async () => {
+  const url = '/xsfwdt/sys/swmcqdkappswu/MobileJrqdController/getKqInfo.do';
+  const r = await fetch(url, {
+    method: 'POST',
+    credentials: 'include',
+    headers: {'Content-Type': 'application/x-www-form-urlencoded'},
+    body: 'data=' + encodeURIComponent(JSON.stringify({}))
+  });
+  return {status: r.status, text: await r.text()};
+})()"""
+
+SUBMIT_KQ_JS_TEMPLATE = """(async () => {
+  const url = '/xsfwdt/sys/swmcqdkappswu/MobileJrqdController/addKqInfo.do';
+  const param = %s;
+  const r = await fetch(url, {
+    method: 'POST',
+    credentials: 'include',
+    headers: {'Content-Type': 'application/x-www-form-urlencoded'},
+    body: 'data=' + encodeURIComponent(JSON.stringify(param))
+  });
+  return {status: r.status, text: await r.text()};
+})()"""
+
+PAGE_STATE_JS = """(() => {
+  const btn = document.querySelector('.action-button');
+  const text = btn ? btn.innerText.replace(/\\s+/g, ' ').trim() : '';
+  const lines = document.body.innerText.split('\\n');
+  const idx = lines.findIndex(l => l.includes('当前位置'));
+  return {
+    url: location.href,
+    title: document.title,
+    text: document.body.innerText.slice(0, 2000),
+    curLng: window.curlng,
+    curLat: window.curlat,
+    curAddress: idx >= 0 && lines[idx + 1] ? lines[idx + 1].trim() : '',
+    hasRefresh: !!document.querySelector('.van-icon-replay'),
+    actionButtonText: text,
+    canSign: !!document.querySelector('.action-button:not(.disabled)') && text.includes('立即打卡')
+  };
+})()"""
+
+_ocr_engine = None
+_ocr_beta_engine = None
 
 
-# ==================== CI 环境判断 ====================
-def is_ci_environment() -> bool:
-    """
-    综合判断是否运行在 CI 环境，便于本地模拟测试。
-    - GitHub Actions 托管 Runner 会设置 GITHUB_ACTIONS=true
-    - 多数通用 CI 会设置 CI=true
-    - 本地可用 DP_FORCE_HEADLESS=1 强制开启无头
-    """
-    return (
-        os.environ.get('GITHUB_ACTIONS') == 'true'
-        or os.environ.get('CI') == 'true'
-        or os.environ.get('DP_FORCE_HEADLESS') == '1'
-    )
-
-
-# ==================== 工具函数（来自文件一） ====================
-def get_chrome_path() -> str:
-    env_path = os.environ.get('CHROME_PATH')
+def find_chrome_path() -> str:
+    env_path = (os.environ.get("SWU_CHROME_PATH") or "").strip()
     if env_path and os.path.isfile(env_path):
-        return str(env_path)
-    possible_paths = [
-        '/usr/bin/google-chrome', '/usr/bin/google-chrome-stable',
-        '/usr/bin/chromium-browser', '/usr/bin/chromium',
-        '/opt/google/chrome/chrome',
-        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
-    ]
-    for path in possible_paths:
+        return env_path
+    for path in CHROME_CANDIDATES:
         if os.path.isfile(path):
             return path
-    for cmd in ('google-chrome', 'chrome', 'chromium', 'chromium-browser'):
-        chrome_cmd = shutil.which(cmd)
-        if chrome_cmd:
-            return str(chrome_cmd)
-    raise RuntimeError("❌ 未找到 Chrome 浏览器")
+    for name in ("google-chrome", "google-chrome-stable", "chromium",
+                 "chromium-browser", "chrome"):
+        found = shutil.which(name)
+        if found:
+            return found
+    return ""
 
 
-def remove_captcha_image() -> None:
-    if os.path.exists(CAPTCHA_IMG_PATH):
-        try:
-            os.remove(CAPTCHA_IMG_PATH)
-        except OSError:
-            pass
-        try:
-            os.rmdir(CAPTCHA_IMG_DIR)
-        except OSError:
-            pass
+def ensure_location_permission(profile_dir: Path) -> None:
+    prefs = profile_dir / "Default" / "Preferences"
+    if not prefs.is_file():
+        return
+    try:
+        data = json.loads(prefs.read_text(encoding="utf-8", errors="ignore"))
+        geo = (data.setdefault("profile", {})
+                   .setdefault("content_settings", {})
+                   .setdefault("exceptions", {})
+                   .setdefault("geolocation", {}))
+        stamp = str(int((time.time() + 11644473600) * 1000000))
+        for origin in ("https://ehallxgdt.swu.edu.cn:443,*", "https://ehallxgdt.swu.edu.cn,*"):
+            geo[origin] = {"setting": 1, "last_modified": stamp}
+        prefs.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    except (OSError, ValueError):
+        pass
 
 
-def _build_chrome_options(headless: bool = False) -> ChromiumOptions:
-    """集中构造 ChromiumOptions，避免 login 与 browser_page 两处重复"""
-    chrome_path = get_chrome_path()
-    use_headless = headless or is_ci_environment()
+def build_options(profile_dir: Path, background: bool = False,
+                  headless: bool = False) -> ChromiumOptions:
+    ensure_location_permission(profile_dir)
     co = ChromiumOptions()
-    co.set_browser_path(chrome_path)
-    co.set_argument('--window-size=1920,1080')
-    co.set_argument('--no-sandbox')
-    co.set_argument('--disable-gpu')
-    co.set_argument('--disable-dev-shm-usage')
-    co.set_argument('--disable-cache')
-    co.set_argument('--disable-application-cache')
-    if use_headless:
-        co.set_argument('--headless=new')
-        co.set_argument('--disable-blink-features=AutomationControlled')
-        co.set_argument(
-            '--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
-            'AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
-        )
+    chrome = find_chrome_path()
+    if chrome:
+        co.set_browser_path(chrome)
+    for arg in BROWSER_ARGS:
+        co.set_argument(arg)
+    if headless:
+        co.set_argument("--headless=new")
+        co.set_argument("--disable-software-rasterizer")
+        co.set_argument("--hide-scrollbars")
+        co.set_argument(f"--user-agent={HEADLESS_UA}")
+    elif background:
+        co.set_argument("--window-position=-32000,-32000")
+    co.set_user_data_path(str(profile_dir))
     return co
 
 
-@contextmanager
-def browser_page(headless: bool = False) -> Generator[ChromiumPage, None, None]:
-    """创建浏览器页面（上下文管理器）"""
-    co = _build_chrome_options(headless)
-    page = ChromiumPage(co)
+def open_page(profile: Path, background: bool = False,
+              headless: bool = False) -> ChromiumPage:
+    dp = ChromiumPage(build_options(profile, background, headless))
+    dp.get(TARGET)
+    return dp
+
+
+def page_text(dp: ChromiumPage) -> str:
     try:
-        yield page
+        return str(dp.ele("tag:body", timeout=1).text or "")
+    except DrissionError:
+        return ""
+
+
+def find_ele(dp: ChromiumPage, selector: str, timeout: float):
+    try:
+        return dp.ele(selector, timeout=timeout)
+    except DrissionError:
+        return None
+
+
+def is_checkin_ready(dp: ChromiumPage) -> bool:
+    parts = urlsplit(str(dp.url or ""))
+    if parts.hostname != "ehallxgdt.swu.edu.cn" or "swmcqdkappswu" not in parts.path:
+        return False
+    try:
+        return bool(dp.run_js(APP_READY_JS, as_expr=True))
+    except DrissionError:
+        return False
+
+
+def wait_app_ready(dp: ChromiumPage, timeout: float = 15.0) -> bool:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if is_checkin_ready(dp):
+            return True
+        url = str(dp.url or "")
+        if "uaaap.swu.edu.cn" in url or "idm.swu.edu.cn" in url:
+            return False
+        time.sleep(0.4)
+    return is_checkin_ready(dp)
+
+
+def wait_page_dom(dp: ChromiumPage, timeout: float = 12.0,
+                  expect_in_time: bool = True) -> None:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        btn = find_ele(dp, "css:.action-button", timeout=0.5)
+        if btn:
+            text = str(btn.text or "")
+            if text and (not expect_in_time or "不在打卡时间内" not in text):
+                return
+        time.sleep(0.3)
+
+
+def wait_location_settled(dp: ChromiumPage, timeout: float = 12.0) -> dict:
+    deadline = time.time() + timeout
+    state = page_state(dp)
+    while time.time() < deadline:
+        state = page_state(dp)
+        if state.get("curLng") and state.get("curLat"):
+            break
+        time.sleep(0.3)
+    else:
+        return state
+    settle_deadline = time.time() + 3.0
+    while time.time() < settle_deadline:
+        state = page_state(dp)
+        text = state.get("actionButtonText", "")
+        if state.get("canSign") or any(k in text for k in ("今日已打卡", "不在打卡时间内")):
+            break
+        time.sleep(0.3)
+    return state
+
+
+def approx_distance_m(lng1, lat1, lng2, lat2) -> float:
+    r = 6371000.0
+    p1, p2 = math.radians(float(lat1)), math.radians(float(lat2))
+    dp = p2 - p1
+    dl = math.radians(float(lng2) - float(lng1))
+    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return 2 * r * math.asin(min(1.0, math.sqrt(a)))
+
+
+def _require_ocr():
+    global _ocr_engine
+    if _ocr_engine is None:
+        try:
+            import ddddocr
+        except ImportError as exc:
+            raise RuntimeError("缺少 ddddocr，请执行 pip install ddddocr") from exc
+        _ocr_engine = ddddocr.DdddOcr(show_ad=False)
+    return _ocr_engine
+
+
+def _require_ocr_beta():
+    global _ocr_beta_engine
+    if _ocr_beta_engine is None:
+        try:
+            import ddddocr
+            _ocr_beta_engine = ddddocr.DdddOcr(show_ad=False, beta=True)
+        except (ImportError, ValueError):
+            _ocr_beta_engine = False
+    return _ocr_beta_engine or None
+
+
+def _captcha_png_bytes(dp: ChromiumPage, *, timeout_s: float = 8.0) -> bytes:
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        try:
+            data_url = dp.run_js(CAPTCHA_JS) or ""
+        except DrissionError:
+            data_url = ""
+        if data_url and "," in data_url:
+            return base64.b64decode(data_url.split(",", 1)[-1])
+        time.sleep(0.4)
+    return b""
+
+
+def _recognize_captcha(png: bytes) -> tuple[str, float]:
+    ocr = _require_ocr()
+    try:
+        res = ocr.classification(png, probability=True)
+    except (TypeError, ValueError):
+        return str(ocr.classification(png) or "").strip(), 0.0
+    if isinstance(res, dict):
+        code = str(res.get("text") or "").strip()
+        try:
+            confidence = float(res.get("confidence") or 0.0)
+        except (TypeError, ValueError):
+            confidence = 0.0
+        return code, confidence
+    return str(res or "").strip(), 0.0
+
+
+def _refresh_idm_captcha(dp: ChromiumPage) -> None:
+    try:
+        for sel in ("text:确定", ".layui-layer-btn0", "@value=确定"):
+            btn = dp.ele(sel, timeout=0.5)
+            if btn:
+                try:
+                    btn.click()
+                except DrissionError:
+                    pass
+                break
+        img = dp.ele("#kaptchaImage", timeout=5)
+        if img:
+            try:
+                img.click()
+            except DrissionError:
+                pass
+        else:
+            dp.run_js("getKaptcha && getKaptcha();")
+    except DrissionError:
+        pass
+    time.sleep(1.5)
+
+
+def _get_confident_captcha(dp: ChromiumPage) -> str:
+    last = ""
+    for _ in range(MAX_CAPTCHA_READS):
+        raw = _captcha_png_bytes(dp)
+        if not raw:
+            time.sleep(0.5)
+            continue
+        code, confidence = _recognize_captcha(raw)
+        if len(code) != 4 or confidence < MIN_CAPTCHA_CONFIDENCE:
+            last = code
+            log.debug("验证码 %r 置信度 %.2f 偏低，换一张", code, confidence)
+            _refresh_idm_captcha(dp)
+            continue
+        beta = _require_ocr_beta()
+        if beta is not None:
+            try:
+                alt = str(beta.classification(raw) or "").strip()
+            except (TypeError, ValueError):
+                alt = code
+            if alt and alt != code:
+                last = code
+                log.info("两个模型结果不一致（%s / %s），换一张", code, alt)
+                _refresh_idm_captcha(dp)
+                continue
+        log.info("验证码 %s（置信度 %.2f，双模型一致）", code, confidence)
+        return code
+    log.warning("连续 %d 张验证码都认不准（最后一张 %r）", MAX_CAPTCHA_READS, last)
+    return ""
+
+
+def _human_like_move(dp: ChromiumPage, elem, *, steps: int = 4) -> None:
+    try:
+        box = elem.rect.location
+        size = elem.rect.size
+        target_x = box[0] + size[0] / 2
+        target_y = box[1] + size[1] / 2
+        start_x, start_y = target_x - 180, target_y - 120
+        for i in range(1, steps + 1):
+            x = start_x + (target_x - start_x) * i / steps
+            y = start_y + (target_y - start_y) * i / steps
+            dp.actions.move_to((int(x), int(y)))
+            time.sleep(0.12)
+    except DrissionError:
+        pass
+
+
+def _click_unified_entry(dp: ChromiumPage, *, settle: float = 1.0,
+                         timeout: float = 20.0) -> bool:
+    btn = None
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        btn = (dp.ele("@src=img/unified_button.png", timeout=2)
+               or dp.ele("div.loginMethd", timeout=2))
+        if btn:
+            break
+        time.sleep(0.5)
+    if not btn:
+        return False
+
+    time.sleep(settle)
+
+    for approach in ("mouse", "mouse", "js"):
+        try:
+            if approach == "mouse":
+                _human_like_move(dp, btn)
+                btn.click()
+            else:
+                dp.run_js("_goLogin && _goLogin();")
+        except DrissionError:
+            log.debug("点击统一认证入口失败（%s）", approach)
+        deadline = time.time() + min(timeout, 20.0)
+        while time.time() < deadline:
+            if dp.ele("#loginName", timeout=1):
+                return True
+            time.sleep(0.5)
+        if not dp.ele("div.loginMethd", timeout=2):
+            dp.get(TARGET)
+            time.sleep(2.0)
+            btn = (dp.ele("@src=img/unified_button.png", timeout=5)
+                   or dp.ele("div.loginMethd", timeout=5))
+            if not btn:
+                break
+    return False
+
+
+def _login_page_hint(body: str) -> str:
+    for kw in ("密码错误", "用户名或密码", "账号或密码", "锁定", "冻结",
+               "验证码不正确", "验证码错误", "验证码输入不正确"):
+        if kw in body:
+            return kw
+    return ""
+
+
+def _looks_like_captcha_error(text: str) -> bool:
+    return any(kw in text for kw in CAPTCHA_ERROR_HINTS)
+
+
+def submit_login(dp: ChromiumPage, username: str, password: str,
+                 max_captcha_attempts: int) -> tuple[bool, str]:
+    last_error = "未提交登录表单"
+    need_refill = True
+    for attempt in range(1, max_captcha_attempts + 1):
+        if need_refill:
+            user_ele = dp.ele("#loginName", timeout=8)
+            pass_ele = dp.ele("#password", timeout=8)
+            if not user_ele or not pass_ele:
+                return False, "登录页缺少账号或密码输入框（可能被瑞数拦截）"
+            user_ele.clear().input(username)
+            pass_ele.clear().input(password)
+            need_refill = False
+
+        code = _get_confident_captcha(dp)
+        if not code:
+            last_error = "连续多张验证码都识别不确定，未提交"
+            break
+
+        cap = dp.ele("#validateCode", timeout=8)
+        if not cap:
+            return False, "登录页缺少验证码输入框"
+        cap.clear()
+        dp.actions.click(cap).type(code)
+        dp.run_js(
+            "var el=arguments[0];"
+            "el.dispatchEvent(new Event('input',{bubbles:true}));"
+            "el.dispatchEvent(new Event('change',{bubbles:true}));"
+            "el.dispatchEvent(new Event('blur',{bubbles:true}));", cap)
+
+        button = (dp.ele("@style=vertical-align: top;", timeout=2)
+                  or dp.ele(".btn.btn-default.blue", timeout=2)
+                  or dp.ele("tag:input@type=submit", timeout=2))
+        if button:
+            button.click()
+        else:
+            dp.run_js("butOnClick && butOnClick();")
+
+        deadline = time.time() + 15.0
+        while time.time() < deadline:
+            if is_checkin_ready(dp):
+                return True, f"第 {attempt} 次提交成功（验证码 {code}）"
+            time.sleep(0.3)
+
+        body = page_text(dp)
+        hint = _login_page_hint(body)
+        if hint and any(k in hint for k in ("密码", "锁定", "冻结", "账号")):
+            return False, f"统一认证拒绝登录：{hint}（请检查账号密码，勿反复重试）"
+        if _looks_like_captcha_error(body):
+            last_error = f"验证码错误（第 {attempt} 次，识别为 {code}）"
+            print(f"[提示] {last_error}，在当前页面换图重试")
+            _refresh_idm_captcha(dp)
+            continue
+        last_error = f"第 {attempt} 次提交未进入打卡页：{hint or (body[:100] or '页面空白')}"
+        print(f"[提示] {last_error}")
+        if not dp.ele("#loginName", timeout=1):
+            break
+        need_refill = True
+    return False, last_error
+
+
+def _run_login(dp: ChromiumPage, username: str, password: str,
+               max_captcha_attempts: int, settle_seconds: float) -> tuple[bool, str]:
+    t0 = time.monotonic()
+    print(f"打开新版入口：{TARGET}")
+    dp.get(TARGET)
+
+    deadline = time.time() + 20.0
+    login_ready = False
+    while time.time() < deadline:
+        if dp.ele("#loginName", timeout=0.8):
+            login_ready = True
+            break
+        if dp.ele("@src=img/unified_button.png", timeout=0.8) or dp.ele("div.loginMethd", timeout=0.8):
+            break
+        if is_checkin_ready(dp):
+            return True, "已有有效登录态，直接进入打卡页"
+        time.sleep(0.3)
+
+    if not login_ready:
+        print("点击「统一认证登录」进入账号密码页……")
+        if not _click_unified_entry(dp, settle=settle_seconds, timeout=20.0):
+            return False, "点击「统一认证登录」后未进入 idm 登录页（疑似被瑞数拦截，稍后重试）"
+
+    if not dp.ele("#loginName", timeout=5):
+        return False, "未渲染出账号密码登录框"
+
+    _require_ocr()
+    ok, msg = submit_login(dp, username, password, max_captcha_attempts)
+    if ok:
+        elapsed = time.monotonic() - t0
+        print(f"登录成功，耗时 {elapsed:.1f}s，页面：{dp.url[:140]}")
+    return ok, msg
+
+
+def login_session(username: str, password: str, *,
+                  background: bool = False,
+                  profile: Path = DEFAULT_PROFILE_PATH,
+                  max_captcha_attempts: int = 5, settle_seconds: float = 1.0,
+                  headless: bool = False
+                  ) -> tuple[ChromiumPage | None, bool, str]:
+    profile.mkdir(parents=True, exist_ok=True)
+    dp = ChromiumPage(build_options(profile, background, headless))
+    try:
+        ok, msg = _run_login(dp, username, password, max_captcha_attempts, settle_seconds)
+    except DrissionError as exc:
+        ok, msg = False, f"浏览器登录过程异常：{exc}"
+    if not ok:
+        try:
+            dp.quit()
+        except DrissionError:
+            pass
+        return None, False, msg
+    return dp, True, msg
+
+
+def login(username: str, password: str, *,
+          background: bool = False,
+          profile: Path = DEFAULT_PROFILE_PATH,
+          max_captcha_attempts: int = 5, settle_seconds: float = 1.0,
+          headless: bool = False) -> tuple[bool, str]:
+    dp, ok, msg = login_session(
+        username, password, background=background, profile=profile,
+        max_captcha_attempts=max_captcha_attempts, settle_seconds=settle_seconds,
+        headless=headless,
+    )
+    if dp is not None:
+        try:
+            dp.quit()
+        except DrissionError:
+            pass
+    return ok, msg
+
+
+def auto_login(profile: Path, background: bool, username: str, password: str,
+               max_captcha_attempts: int = 5, settle_seconds: float = 1.0,
+               headless: bool = False
+               ) -> tuple[ChromiumPage | None, bool, str]:
+    if not username or not password:
+        return None, False, "自动登录需要 SWU_USERNAME / SWU_PASSWORD 或 --username / --password"
+    return login_session(
+        username, password, background=background, profile=profile,
+        max_captcha_attempts=max_captcha_attempts, settle_seconds=settle_seconds,
+        headless=headless,
+    )
+
+
+def call_get_kq(dp: ChromiumPage) -> dict:
+    try:
+        res = dp.run_js(GET_KQ_JS, as_expr=True)
+    except DrissionError as exc:
+        return {"error": f"执行页面请求失败：{exc}"}
+    if not isinstance(res, dict):
+        return {"error": "页面请求未返回数据（可能被瑞数拦截）"}
+    if res.get("status") != 200:
+        return {"error": f"HTTP {res.get('status')}", "raw": str(res.get("text", ""))[:300]}
+    try:
+        body = json.loads(res["text"])
+    except ValueError:
+        return {"error": "响应不是 JSON（可能被瑞数拦截）", "raw": str(res["text"])[:300]}
+    if body.get("code") != "0":
+        return {"error": body.get("msg") or "接口返回非成功", "raw": body}
+    return body.get("data") or {}
+
+
+def page_state(dp: ChromiumPage) -> dict:
+    try:
+        res = dp.run_js(PAGE_STATE_JS, as_expr=True)
+    except DrissionError:
+        return {"url": str(dp.url or ""), "title": "", "text": ""}
+    return res if isinstance(res, dict) else {"url": str(dp.url or ""), "title": "", "text": ""}
+
+
+def print_status(data: dict, state: dict) -> None:
+    cfg = data.get("CONFIG_INFO") or {}
+    qd = data.get("QD_INFO") or {}
+    dd_list = data.get("DD_LIST") or []
+    print(f"时间       : {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+    print(f"页面       : {state.get('title') or '(未加载)'}  {state.get('url', '')[:120]}")
+    print(f"服务端窗口 : IN_TIME={cfg.get('IN_TIME')}  {cfg.get('DKKSSJ', '?')}-{cfg.get('DKJSSJ', '?')}"
+          f"  延迟至 {cfg.get('YCDKJSSJ', '?')}  日期 {cfg.get('CZRQ', '?')}")
+    print(f"今日签到   : HAS_QD={qd.get('HAS_QD')} ({'已签到' if str(qd.get('HAS_QD')) == '1' else '未签到'})")
+    for dd in dd_list:
+        print(f"打卡地点   : {dd.get('QDDD')}  编号 {str(dd.get('DDDM'))[:12]}…"
+              f"  坐标({dd.get('JDZB')}, {dd.get('WDZB')})  范围 {dd.get('YXFW')}m")
+    cur = state.get("curLng"), state.get("curLat")
+    if cur[0] and cur[1]:
+        loc_info = f"页面定位   : 经度 {cur[0]}  纬度 {cur[1]}"
+        if state.get("curAddress"):
+            loc_info += f"  地址 {state['curAddress']}"
+        print(loc_info)
+    if state.get("actionButtonText"):
+        print(f"打卡按钮   : {state['actionButtonText']}"
+              f"{'（可点）' if state.get('canSign') else '（不可点）'}")
+    if data.get("error"):
+        print(f"异常       : {data['error']}  {str(data.get('raw', ''))[:200]}")
+
+
+def submit_direct(dp: ChromiumPage, lng: str, lat: str, addr: str,
+                  dddm: str = "") -> tuple[bool, str]:
+    data = call_get_kq(dp)
+    dd_list = data.get("DD_LIST") or []
+    if not dd_list:
+        return False, "getKqInfo 未返回 DD_LIST，无法确定 DDDM"
+
+    target = None
+    if dddm:
+        target = next((d for d in dd_list if str(d.get("DDDM")) == str(dddm)), None)
+        if not target:
+            return False, f"指定的 DDDM {dddm} 不在 DD_LIST 中"
+    else:
+        target = next((d for d in dd_list if addr and addr in str(d.get("QDDD", ""))), None)
+        if not target:
+            target = min(
+                dd_list,
+                key=lambda d: approx_distance_m(lng, lat, d.get("JDZB", 0), d.get("WDZB", 0)),
+            )
+            dist = approx_distance_m(lng, lat, target.get("JDZB", 0), target.get("WDZB", 0))
+            yxfw = float(target.get("YXFW", 150))
+            if dist > yxfw:
+                return False, (f"固定坐标 ({lng}, {lat}) 距所有点位都超过 {yxfw}m，"
+                               f"最近的是「{target.get('QDDD')}」约 {dist:.0f}m")
+
+    if not target:
+        return False, f"未能在 DD_LIST 中匹配到点位（addr={addr!r}, 坐标=({lng}, {lat})）"
+
+    dddm_val = str(target.get("DDDM"))
+    param = {
+        "DDDM": dddm_val,
+        "QDDZ": addr,
+        "JDZB": str(lng),
+        "WDZB": str(lat),
+    }
+    print(f"提交参数：DDDM={dddm_val[:12]}…（{target.get('QDDD')}）  "
+          f"QDDZ={addr}  JDZB={lng}  WDZB={lat}")
+
+    script = SUBMIT_KQ_JS_TEMPLATE % json.dumps(param, ensure_ascii=False)
+    try:
+        res = dp.run_js(script, as_expr=True)
+    except DrissionError as exc:
+        return False, f"提交请求执行失败：{exc}"
+    if not isinstance(res, dict):
+        return False, "提交请求未返回数据（可能被瑞数拦截）"
+    if res.get("status") != 200:
+        return False, f"提交失败 HTTP {res.get('status')}: {str(res.get('text', ''))[:200]}"
+    try:
+        body = json.loads(res["text"])
+    except ValueError:
+        return False, f"提交响应非 JSON: {str(res.get('text', ''))[:200]}"
+    if body.get("code") != "0":
+        return False, f"提交被拒: {body.get('msg') or body}"
+
+    for _ in range(10):
+        time.sleep(1)
+        after = call_get_kq(dp)
+        if str((after.get("QD_INFO") or {}).get("HAS_QD")) == "1":
+            return True, "已回查确认：HAS_QD=1（已签到）"
+    return False, f"提交返回成功但回查 HAS_QD 仍非 1（原始响应：{body}）"
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="新版 ehallxgdt 今日签到（直接构造提交版）")
+    ap.add_argument("--dry-run", action="store_true", help="只读查询，不提交签到")
+    ap.add_argument("--submit", action="store_true",
+                    help="兼容旧参数：现在默认就会提交，无需再传")
+    ap.add_argument("--wait", type=int, default=0,
+                    help="最多等待 N 分钟直到进入打卡时段")
+    ap.add_argument("--interval", type=int, default=60, help="等待轮询间隔秒数，默认 60")
+    ap.add_argument("--profile", default=DEFAULT_PROFILE,
+                    help=f"浏览器用户数据目录，默认 {DEFAULT_PROFILE}")
+    ap.add_argument("--username", default="", help="学号（默认读环境变量 SWU_USERNAME）")
+    ap.add_argument("--password", default="", help="统一认证密码（默认读环境变量 SWU_PASSWORD）")
+    ap.add_argument("--auto-login", action="store_true", help="兼容旧参数：默认已启用自动登录")
+    ap.add_argument("--manual", action="store_true", help="禁用自动登录（要求已有登录态）")
+    ap.add_argument("--background", action="store_true",
+                    help="后台运行：有头模式把窗口移出屏幕")
+    ap.add_argument("--headless", action="store_true",
+                    help="无头模式（GitHub Actions 等无 GUI 环境用；瑞数拦截概率更高）")
+    ap.add_argument("--attempts", type=int, default=5, help="验证码提交最多重试次数")
+    ap.add_argument("--settle", type=float, default=1.0, help="瑞数脚本就绪等待秒数，默认 1.0")
+    ap.add_argument("--out", default="", help="把状态 JSON 保存到指定文件")
+    ap.add_argument("--lng", default=FIXED_LNG, help=f"提交经度，默认 {FIXED_LNG}")
+    ap.add_argument("--lat", default=FIXED_LAT, help=f"提交纬度，默认 {FIXED_LAT}")
+    ap.add_argument("--addr", default=FIXED_ADDR, help=f"提交地址，默认 {FIXED_ADDR}")
+    ap.add_argument("--dddm", default="", help="直接指定点位编号（默认按 addr/坐标匹配 DD_LIST）")
+    args = ap.parse_args(argv)
+
+    profile = ROOT / args.profile
+    profile.mkdir(parents=True, exist_ok=True)
+    username = (args.username or os.environ.get("SWU_USERNAME") or "").strip()
+    password = (args.password or os.environ.get("SWU_PASSWORD") or "").strip()
+
+    dp = open_page(profile, args.background, args.headless)
+    try:
+        if not wait_app_ready(dp):
+            print(f"登录态失效：当前停留在 {str(dp.url or '')[:120]}")
+            if args.manual:
+                print("RESULT=--manual 模式未自动登录，请先完成浏览器登录")
+                return 3
+            try:
+                dp.quit()
+            except DrissionError:
+                pass
+            new_dp, ok, msg = auto_login(
+                profile, args.background, username, password,
+                max_captcha_attempts=args.attempts, settle_seconds=args.settle,
+                headless=args.headless,
+            )
+            if not ok or new_dp is None:
+                print(f"RESULT=自动登录未完成：{msg}")
+                print("请设置 SWU_USERNAME / SWU_PASSWORD 后重试")
+                return 3
+            dp = new_dp
+            print("登录结果：", msg)
+
+        do_submit = not args.dry_run
+        deadline = time.time() + args.wait * 60
+        while True:
+            data = call_get_kq(dp)
+            in_time = str((data.get("CONFIG_INFO") or {}).get("IN_TIME")) == "1"
+            wait_page_dom(dp, expect_in_time=in_time)
+            state = wait_location_settled(dp)
+            print_status(data, state)
+            result = {"time": datetime.now().isoformat(timespec="seconds"),
+                      "data": data, "page": state,
+                      "fixed_submit": {"lng": args.lng, "lat": args.lat,
+                                       "addr": args.addr, "dddm": args.dddm}}
+            if args.out:
+                Path(args.out).write_text(
+                    json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8"
+                )
+            has_qd = str((data.get("QD_INFO") or {}).get("HAS_QD")) == "1"
+            if has_qd or not do_submit or in_time:
+                break
+            if time.time() >= deadline:
+                print("等待超时：当前不在打卡时段，未提交。")
+                return 2
+            print(f"当前不在打卡时段，{args.interval} 秒后重查（最长等待 {args.wait} 分钟）…")
+            time.sleep(args.interval)
+            try:
+                dp.refresh()
+            except DrissionError:
+                pass
+            wait_app_ready(dp, timeout=10.0)
+
+        if has_qd:
+            print("RESULT=今日已签到（无需重复提交）")
+            return 0
+        if not do_submit:
+            print("RESULT=只读查询完成（--dry-run 模式未提交）")
+            return 0
+        if str((data.get("CONFIG_INFO") or {}).get("IN_TIME")) != "1":
+            print("RESULT=不在打卡时段，已拒绝提交")
+            return 2
+
+        ok, msg = submit_direct(dp, args.lng, args.lat, args.addr, args.dddm)
+        after = call_get_kq(dp)
+        final = {"time": datetime.now().isoformat(timespec="seconds"),
+                 "submit_ok": ok, "submit_msg": msg, "after": after,
+                 "fixed_submit": {"lng": args.lng, "lat": args.lat,
+                                  "addr": args.addr, "dddm": args.dddm}}
+        if args.out:
+            Path(args.out).write_text(
+                json.dumps(final, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+        if ok and str((after.get("QD_INFO") or {}).get("HAS_QD")) == "1":
+            print(f"RESULT=打卡成功；{msg}")
+            return 0
+        print(f"RESULT=打卡未确认；{msg}")
+        print_status(after, page_state(dp))
+        return 1
     finally:
         try:
-            page.quit()
-        except Exception:
+            dp.quit()
+        except DrissionError:
             pass
-
-
-def find_element(page: ChromiumPage, *selectors: Any, timeout: int = 3):
-    for sel in selectors:
-        if callable(sel):
-            el = sel(page)
-        else:
-            el = page.ele(sel, timeout=timeout)
-        if el:
-            return el
-    return None
-
-
-def api_request(method: str, url: str, token: str,
-                params: Optional[dict] = None,
-                data: Optional[dict] = None,
-                json_data: Optional[dict] = None) -> dict:
-    headers = {"fighter-auth-token": token}
-    if json_data is not None:
-        headers["Content-Type"] = "application/json;charset=UTF-8"
-    try:
-        resp = requests.request(
-            method, url, headers=headers, params=params,
-            data=data, json=json_data, timeout=TIMEOUT_API
-        )
-        resp.raise_for_status()
-        return resp.json()
-    except requests.RequestException as e:
-        raise RuntimeError(f"API 请求失败: {e}") from e
-
-
-# ==================== 验证码识别（来自文件一） ====================
-def recognize_captcha(page: ChromiumPage, max_retries: int = 3) -> str:
-    ocr = ddddocr.DdddOcr(show_ad=False)
-    for attempt in range(max_retries):
-        img = find_element(
-            page,
-            '@id=kaptchaImage',
-            '@src=/am/validate.code',
-            lambda p: next((el for el in p.eles('tag:img', timeout=2)
-                            if 'captcha' in (el.attr('src') or '').lower() or
-                               'code' in (el.attr('src') or '').lower()), None)
-        )
-        if not img:
-            raise RuntimeError("❌ 未找到验证码图片元素")
-        os.makedirs(CAPTCHA_IMG_DIR, exist_ok=True)
-        img.save(path=CAPTCHA_IMG_DIR, name='captcha.png')
-        with open(CAPTCHA_IMG_PATH, 'rb') as f:
-            image_bytes = f.read()
-        result = ocr.classification(image_bytes)
-        print(f"识别到的验证码: {result}")
-        if len(result) >= 4 and result.isalnum():
-            return result
-        print(f"⚠️ 验证码识别结果不合理（{result}），刷新重试...")
-        try:
-            img.click()
-        except Exception:
-            pass
-        time.sleep(1)
-    raise RuntimeError("❌ 验证码识别失败")
-
-
-# ==================== 登录辅助函数（来自文件一） ====================
-def _wait_for_login_redirect(page: ChromiumPage) -> Optional[str]:
-    start_time = time.time()
-    entered_target = False
-    token = None
-    while time.time() - start_time < TIMEOUT_PAGE_LOAD:
-        current_url = page.url
-        if 'of.swu.edu.cn' in current_url:
-            if not entered_target:
-                print("✅ 已进入目标域，开始轮询 localStorage...")
-                entered_target = True
-            token = page.run_js('return localStorage.getItem("access_token");')
-            if token:
-                print("✅ 从 localStorage 获取 token 成功，验证有效性...")
-                try:
-                    test_url = API_USER_URL
-                    js_check = f'''
-                        return fetch("{test_url}", {{
-                            headers: {{"fighter-auth-token": "{token}"}}
-                        }}).then(r => r.ok);
-                    '''
-                    ok = page.run_js(js_check)
-                    if ok:
-                        print("✅ localStorage 中的 token 有效")
-                        return token
-                    print("⚠️ token 无效，继续等待...")
-                    token = None
-                except Exception as e:
-                    print(f"⚠️ 验证 token 异常: {e}")
-                    token = None
-        else:
-            if entered_target:
-                entered_target = False
-        elapsed = time.time() - start_time
-        if int(elapsed) % 5 == 0:
-            print(f"⏳ 已等待 {elapsed:.0f}s，当前 URL: {current_url[:80]}...")
-        time.sleep(0.2)
-    return None
-
-
-def _handle_iframe(page: ChromiumPage) -> None:
-    iframes = page.eles('tag:iframe', timeout=3)
-    if iframes:
-        print(f"发现 {len(iframes)} 个 iframe，尝试切换")
-        try:
-            frame_method = getattr(page, 'to_frame', None) or getattr(page, 'switch_to_frame', None)
-            if frame_method:
-                frame_method(iframes[0])
-        except Exception as e:
-            print(f"⚠️ 切换 iframe 失败: {e}")
-
-
-def _navigate_to_login(page: ChromiumPage) -> None:
-    page.get(LOGIN_URL)
-    print(f"当前页面标题: {page.title}")
-    unified_btn = page.ele('@src=img/unified_button.png', timeout=5)
-    if unified_btn:
-        unified_btn.click()
-        print("已点击统一认证按钮，等待跳转...")
-        start_wait = time.time()
-        while time.time() - start_wait < 8:
-            time.sleep(0.5)
-            if 'idm.swu.edu.cn' in page.url or 'Login' in page.url:
-                print(f"✅ 跳转成功，当前URL: {page.url[:100]}...")
-                break
-        else:
-            print("⚠️ 跳转超时，尝试刷新页面...")
-            page.refresh()
-            time.sleep(3)
-            if 'idm.swu.edu.cn' not in page.url and 'Login' not in page.url:
-                print("⚠️ 刷新后仍未进入登录页，尝试直接访问基础登录页...")
-                page.get(BASE_LOGIN_URL)
-                time.sleep(2)
-    else:
-        print("未找到统一认证按钮，直接访问基础登录页...")
-        page.get(BASE_LOGIN_URL)
-        time.sleep(2)
-
-
-def _fill_login_form(page: ChromiumPage, username: str, password: str) -> str:
-    username_input = find_element(
-        page,
-        '@name=username',
-        '@name=j_username',
-        lambda p: p.eles('tag:input@type=text', timeout=3)[0] if p.eles('tag:input@type=text', timeout=3) else None
-    )
-    if not username_input:
-        raise RuntimeError("❌ 未找到用户名输入框")
-    username_input.clear().input(username)
-    print("✅ 已输入用户名")
-
-    password_input = find_element(
-        page,
-        '@name=password',
-        '@name=j_password',
-        lambda p: p.eles('tag:input@type=password', timeout=3)[0] if p.eles('tag:input@type=password', timeout=3) else None
-    )
-    if not password_input:
-        raise RuntimeError("❌ 未找到密码输入框")
-    password_input.clear().input(password)
-    print("✅ 已输入密码")
-
-    captcha_code = recognize_captcha(page)
-    print(f"最终识别验证码: {captcha_code}")
-
-    captcha_input = find_element(
-        page,
-        '@name=captcha',
-        '@name=verificationCode',
-        lambda p: p.eles('tag:input@type=text', timeout=3)[-1] if len(p.eles('tag:input@type=text', timeout=3)) > 1 else None,
-        'xpath://input[@type="text"][position()>2]'
-    )
-    if not captcha_input:
-        raise RuntimeError("❌ 未找到验证码输入框")
-    captcha_input.clear()
-    page.actions.click(captcha_input).wait(0.1)
-    for ch in captcha_code:
-        page.actions.type(ch).wait(0.05)
-    page.run_js('''
-        var el = arguments[0];
-        el.dispatchEvent(new Event('input', { bubbles: true }));
-        el.dispatchEvent(new Event('change', { bubbles: true }));
-        el.dispatchEvent(new Event('blur', { bubbles: true }));
-        el.dispatchEvent(new Event('keyup', { bubbles: true }));
-        el.dispatchEvent(new Event('keydown', { bubbles: true }));
-    ''', captcha_input)
-    time.sleep(0.3)
-    print("✅ 已输入验证码")
-    return captcha_code
-
-
-def _click_login_button(page: ChromiumPage) -> None:
-    login_btn = find_element(
-        page,
-        '@style=vertical-align: top;',
-        '.btn.btn-default.blue',
-        'tag:input@type=submit',
-        'text=登录'
-    )
-    if not login_btn:
-        raise RuntimeError("❌ 未找到登录按钮")
-    page.actions.move_to(login_btn).click().wait(0.5)
-    print("✅ 已点击登录按钮")
-    time.sleep(1)
-    error_msgs = page.eles('.error, #err, .msg-error, .alert-danger', timeout=1)
-    if error_msgs:
-        raise RuntimeError(f"登录失败: {error_msgs[0].text}")
-
-
-# ==================== 登录主函数（返回 page 和 token） ====================
-def login_and_get_page(username: str, password: str, headless: bool = False) -> Tuple[ChromiumPage, str]:
-    """
-    使用文件一的登录逻辑，返回浏览器页面对象和 token。
-    调用者需负责最终关闭 page。
-    """
-    last_exception = None
-    for attempt in range(1, MAX_RETRIES + 1):
-        print(f"\n--- 第 {attempt} 次尝试登录 ---")
-        co = _build_chrome_options(headless)
-        page = ChromiumPage(co)
-        try:
-            _navigate_to_login(page)
-            _handle_iframe(page)
-            _fill_login_form(page, username, password)
-            _click_login_button(page)
-            time.sleep(0.5)
-            page.get(LOGIN_URL)
-            time.sleep(2)
-            print("等待登录成功后跳转...")
-            token = _wait_for_login_redirect(page)
-            if token:
-                remove_captcha_image()
-                return page, token
-            raise RuntimeError("获取 token 超时或无效")
-        except Exception as e:
-            print(f"第 {attempt} 次尝试失败: {e}")
-            remove_captcha_image()
-            try:
-                page.quit()
-            except Exception:
-                pass
-            last_exception = e
-            if attempt == MAX_RETRIES:
-                break
-            print("等待 2 秒后重试...")
-            time.sleep(2)
-    raise RuntimeError(f"登录失败，已重试 {MAX_RETRIES} 次。") from last_exception
-
-
-# ==================== 任务查询和学号获取（来自文件一） ====================
-def get_today_task(token: str) -> dict:
-    """获取今日打卡任务，返回任务字典（可能为空）"""
-    result = api_request('POST', API_TASK_URL, token, data={"pageNum": 1, "pageSize": 1})
-    records = result.get("data", {}).get("records", [])
-    return records[0] if records else {}
-
-
-def get_student_id(token: str) -> str:
-    result = api_request('GET', API_USER_URL, token)
-    return result["data"]["subject"]["username"]
-
-
-# ==================== 打卡方式1：浏览器 fetch 提交（来自文件一） ====================
-def checkin_with_page(page: ChromiumPage, token: str) -> Tuple[bool, str]:
-    try:
-        print("正在导航到 of.swu.edu.cn 以建立同源环境...")
-        page.get('https://of.swu.edu.cn')
-        time.sleep(1)
-
-        task = get_today_task(token)
-        if not task:
-            msg = "今日无打卡任务"
-            print(f"ℹ️ {msg}")
-            return True, msg
-
-        if task.get("qdzt") == "已签到":
-            msg = "今日已签到，无需重复"
-            print(f"✅ {msg}")
-            return True, msg
-
-        student_id = get_student_id(token)
-        print(f"当前用户学号: {student_id}")
-
-        formid = task["formId"]
-        record_id = task["id"]
-        url = "https://of.swu.edu.cn/gateway/fighter-baida/api/form-instance/save"
-        params = {"formId": formid, "isSubmitProcess": False}
-        query = "&".join(f"{k}={v}" for k, v in params.items())
-        full_url = f"{url}?{query}"
-
-        headers = {
-            "fighter-auth-token": token,
-            "Content-Type": "application/json;charset=UTF-8"
-        }
-        payload = {
-            "id": record_id,
-            "formId": formid,
-            "tsrq": time.strftime("%Y-%m-%d"),
-            "xh": student_id,
-            "qdsj": CHECKIN_TIME_RANGE,
-        }
-
-        js_code = f'''
-            return fetch("{full_url}", {{
-                method: "POST",
-                headers: {json.dumps(headers)},
-                body: JSON.stringify({json.dumps(payload)})
-            }})
-            .then(response => response.json())
-            .catch(error => ({{ error: error.message }}));
-        '''
-        result = page.run_js(js_code)
-        if result and result.get("error"):
-            msg = f"打卡提交异常: {result['error']}"
-            print(f"❌ {msg}")
-            return False, msg
-
-        if result.get("code") == 200 and result.get("data"):
-            msg = "打卡成功！"
-            print(f"✅ {msg}")
-            return True, msg
-        else:
-            msg = f"打卡失败: {result.get('msg', '未知错误')}"
-            print(f"❌ {msg}")
-            return False, msg
-
-    except Exception as e:
-        msg = f"打卡过程中异常: {e}"
-        print(f"❌ {msg}")
-        return False, msg
-
-
-# ==================== 打卡方式2（备用1）：api_request json= 方式（来自文件一） ====================
-def checkin_with_requests(token: str) -> Tuple[bool, str]:
-    try:
-        task = get_today_task(token)
-        if not task:
-            return True, "今日无打卡任务"
-        if task.get("qdzt") == "已签到":
-            return True, "今日已签到，无需重复"
-
-        student_id = get_student_id(token)
-        payload = {
-            "id": task["id"],
-            "formId": task["formId"],
-            "tsrq": time.strftime("%Y-%m-%d"),
-            "xh": student_id,
-            "qdsj": CHECKIN_TIME_RANGE,
-        }
-        params = {"formId": task["formId"], "isSubmitProcess": False}
-        result = api_request('POST', API_CHECKIN_URL, token, params=params, json_data=payload)
-        if result.get("code") == 200 and result.get("data"):
-            return True, "打卡成功！"
-        return False, f"打卡失败: {result.get('msg', '未知错误')}"
-    except Exception as e:
-        return False, f"异常: {e}"
-
-
-# ==================== 打卡方式3（备用2）：文件二原版 data=json.dumps 方式 ====================
-def checkin_with_requests_legacy(token: str) -> Tuple[bool, str]:
-    """
-    完全对应文件二的 checkin 逻辑：
-      - 使用 requests 直接构造请求
-      - 使用 data=json.dumps(payload) 而非 json= 方式提交
-    作为第 3 级降级策略，可绕过某些对 Content-Type / body 格式敏感的网关行为。
-    """
-    try:
-        task = get_today_task(token)
-        if not task:
-            return True, "今日无打卡任务"
-        if task.get("qdzt") == "已签到":
-            return True, "今日已签到，无需重复"
-
-        student_id = get_student_id(token)
-        print(f"当前用户学号(legacy): {student_id}")
-
-        formid = task["formId"]
-        record_id = task["id"]
-        url = "https://of.swu.edu.cn/gateway/fighter-baida/api/form-instance/save"
-        params = {"formId": formid, "isSubmitProcess": False}
-        headers = {
-            "fighter-auth-token": token,
-            "Content-Type": "application/json;charset=UTF-8"
-        }
-        payload = {
-            "id": record_id,
-            "formId": formid,
-            "tsrq": time.strftime("%Y-%m-%d"),
-            "xh": student_id,
-            "qdsj": CHECKIN_TIME_RANGE,
-        }
-
-        resp = requests.post(
-            url,
-            headers=headers,
-            params=params,
-            data=json.dumps(payload),
-            timeout=TIMEOUT_API,
-        )
-        resp.raise_for_status()
-        result = resp.json()
-        if result.get("code") == 200 and result.get("data"):
-            return True, "打卡成功！(legacy)"
-        return False, f"打卡失败: {result.get('msg', '未知错误')}"
-    except Exception as e:
-        return False, f"异常: {e}"
-
-
-# ==================== 主程序 ====================
-def main():
-    parser = argparse.ArgumentParser(description='西南大学自动打卡（合并版，适配 GitHub Actions）')
-    parser.add_argument('--no-headless', action='store_true', help='禁用无头模式（仅本地调试时使用）')
-    args = parser.parse_args()
-    # 默认无头；CI 环境自动无头（is_ci_environment 判断），本地可通过 --no-headless 强制显示窗口
-    headless_mode = not args.no_headless
-
-    # 打印运行环境，便于排查
-    print("=" * 60)
-    print(f"运行环境: {'CI/无头' if (headless_mode or is_ci_environment()) else '本地/有头'}")
-    print(f"GITHUB_ACTIONS={os.environ.get('GITHUB_ACTIONS')} "
-          f"CI={os.environ.get('CI')} "
-          f"DP_FORCE_HEADLESS={os.environ.get('DP_FORCE_HEADLESS')}")
-    print("=" * 60)
-
-    username = os.environ.get('SWU_USERNAME')
-    password = os.environ.get('SWU_PASSWORD')
-    if not username or not password:
-        print("❌ 请设置环境变量 SWU_USERNAME 和 SWU_PASSWORD")
-        sys.exit(1)
-
-    token: Optional[str] = os.environ.get('SWU_TOKEN', '').strip() or MANUAL_TOKEN.strip()
-    page = None
-
-    if not token:
-        print("未指定手动 token，将自动登录获取...")
-        try:
-            page, token = login_and_get_page(username, password, headless=headless_mode)
-            print(f"\n✅ 获取到的 token: {token[:10]}...")
-        except Exception as e:
-            print(f"❌ 自动登录失败: {e}")
-            sys.exit(1)
-    else:
-        print(f"使用手动指定的 token: {token[:10]}...")
-        try:
-            student_id = get_student_id(token)
-            print(f"Token 有效，当前学号: {student_id}")
-        except Exception as e:
-            print(f"❌ Token 无效或已过期: {e}")
-            sys.exit(1)
-
-    print("\n--- 开始打卡 ---")
-    success = False
-    reason = ""
-
-    # 三级降级策略
-    if page is not None:
-        success, reason = checkin_with_page(page, token)
-        if not success:
-            print(f"⚠️ 浏览器打卡失败（{reason}），切换到 requests 备用方式...")
-            success, reason = checkin_with_requests(token)
-    else:
-        success, reason = checkin_with_requests(token)
-
-    # 备用2：文件二原版 requests 方式
-    if not success:
-        print(f"⚠️ requests 方式失败（{reason}），切换到文件二原版 requests 方式...")
-        success, reason = checkin_with_requests_legacy(token)
-
-    # 清理浏览器资源
-    if page:
-        try:
-            page.quit()
-            print("✅ 浏览器已关闭")
-        except Exception:
-            pass
-
-    if success:
-        print(f"✅ 打卡流程完成：{reason}")
-        sys.exit(0)
-    else:
-        print(f"❌ 打卡失败：{reason}")
-        sys.exit(1)
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
