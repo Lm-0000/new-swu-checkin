@@ -2,8 +2,12 @@
 # -*- coding: utf-8 -*-
 """
 西南大学新版「今日签到」定位打卡（ehallxgdt.swu.edu.cn/xsfwdt/sys/swmcqdkappswu）
-单文件整合版：自动登录（DrissionPage + ddddocr 双模型验证码）+ 查询 + 直接提交 + 回查。
-支持无头模式（--headless），用于 GitHub Actions 等无 GUI 环境。
+单文件整合版：自动登录 + 查询 + 直接提交 + 回查；支持无头模式。
+
+提交位置不再硬编码，必须由以下任一方式提供：
+    - 环境变量：SWU_LNG / SWU_LAT / SWU_ADDR
+    - 命令行参数：--lng / --lat / --addr
+日志与导出的 state.json 均对地址、经纬度、点位名称做脱敏处理。
 """
 
 from __future__ import annotations
@@ -26,17 +30,16 @@ from DrissionPage.errors import BaseError as DrissionError
 
 log = logging.getLogger("swu.checkin")
 
-# 脚本在仓库根目录，所以 ROOT 是脚本所在目录本身
 ROOT = Path(__file__).resolve().parent
 TARGET = "https://ehallxgdt.swu.edu.cn/xsfwdt/sys/swmcqdkappswu/*default/index.do"
 TARGET_URL = TARGET
 DEFAULT_PROFILE = ".browser_profile_dp"
 DEFAULT_PROFILE_PATH = ROOT / DEFAULT_PROFILE
 
-# ============ 固定提交位置（直接构造 addKqInfo.do 用）============
-FIXED_LNG = "106.429778"
-FIXED_LAT = "29.831857"
-FIXED_ADDR = "橘园13舍"
+# 不再硬编码任何地址/坐标；由环境变量或命令行提供
+DEFAULT_LNG = ""
+DEFAULT_LAT = ""
+DEFAULT_ADDR = ""
 
 BROWSER_ARGS = (
     "--no-sandbox",
@@ -611,33 +614,68 @@ def page_state(dp: ChromiumPage) -> dict:
     return res if isinstance(res, dict) else {"url": str(dp.url or ""), "title": "", "text": ""}
 
 
+# -------------------- 脱敏工具 --------------------
+
+def _mask_id(value: str) -> str:
+    s = str(value or "")
+    if len(s) <= 4:
+        return "***"
+    return s[:4] + "***"
+
+
+def _mask_sensitive(obj):
+    """对 data/page 中的地址、坐标、点位名做脱敏，避免写入日志或 state.json。"""
+    if isinstance(obj, dict):
+        out = {}
+        for k, v in obj.items():
+            if k in ("QDDD", "QDDZ", "curAddress", "text"):
+                out[k] = "<已隐藏>"
+            elif k in ("JDZB", "WDZB", "curLng", "curLat"):
+                out[k] = "<已隐藏>"
+            elif k == "DDDM":
+                out[k] = _mask_id(v)
+            else:
+                out[k] = _mask_sensitive(v)
+        return out
+    if isinstance(obj, list):
+        return [_mask_sensitive(x) for x in obj]
+    return obj
+
+
+def sanitize_result(data: dict, state: dict) -> dict:
+    return {
+        "data": _mask_sensitive(data),
+        "page": _mask_sensitive(state),
+    }
+
+
 def print_status(data: dict, state: dict) -> None:
     cfg = data.get("CONFIG_INFO") or {}
     qd = data.get("QD_INFO") or {}
     dd_list = data.get("DD_LIST") or []
     print(f"时间       : {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
-    print(f"页面       : {state.get('title') or '(未加载)'}  {state.get('url', '')[:120]}")
+    print(f"页面       : {state.get('title') or '(未加载)'}")
     print(f"服务端窗口 : IN_TIME={cfg.get('IN_TIME')}  {cfg.get('DKKSSJ', '?')}-{cfg.get('DKJSSJ', '?')}"
           f"  延迟至 {cfg.get('YCDKJSSJ', '?')}  日期 {cfg.get('CZRQ', '?')}")
     print(f"今日签到   : HAS_QD={qd.get('HAS_QD')} ({'已签到' if str(qd.get('HAS_QD')) == '1' else '未签到'})")
-    for dd in dd_list:
-        print(f"打卡地点   : {dd.get('QDDD')}  编号 {str(dd.get('DDDM'))[:12]}…"
-              f"  坐标({dd.get('JDZB')}, {dd.get('WDZB')})  范围 {dd.get('YXFW')}m")
-    cur = state.get("curLng"), state.get("curLat")
-    if cur[0] and cur[1]:
-        loc_info = f"页面定位   : 经度 {cur[0]}  纬度 {cur[1]}"
-        if state.get("curAddress"):
-            loc_info += f"  地址 {state['curAddress']}"
-        print(loc_info)
+    print(f"打卡地点   : 共 {len(dd_list)} 个点位（名称/坐标已隐藏，范围 {dd_list[0].get('YXFW', '?') if dd_list else '?'}m）")
+    cur_lng, cur_lat = state.get("curLng"), state.get("curLat")
+    if cur_lng and cur_lat:
+        print("页面定位   : 已获取（经纬度与地址已隐藏）")
+    else:
+        print("页面定位   : 未获取")
     if state.get("actionButtonText"):
         print(f"打卡按钮   : {state['actionButtonText']}"
               f"{'（可点）' if state.get('canSign') else '（不可点）'}")
     if data.get("error"):
-        print(f"异常       : {data['error']}  {str(data.get('raw', ''))[:200]}")
+        print(f"异常       : {data['error']}")
 
 
 def submit_direct(dp: ChromiumPage, lng: str, lat: str, addr: str,
                   dddm: str = "") -> tuple[bool, str]:
+    if not (lng and lat and addr):
+        return False, "缺少固定位置配置（SWU_LNG / SWU_LAT / SWU_ADDR 或 --lng/--lat/--addr）"
+
     data = call_get_kq(dp)
     dd_list = data.get("DD_LIST") or []
     if not dd_list:
@@ -647,7 +685,7 @@ def submit_direct(dp: ChromiumPage, lng: str, lat: str, addr: str,
     if dddm:
         target = next((d for d in dd_list if str(d.get("DDDM")) == str(dddm)), None)
         if not target:
-            return False, f"指定的 DDDM {dddm} 不在 DD_LIST 中"
+            return False, "指定的 DDDM 不在 DD_LIST 中"
     else:
         target = next((d for d in dd_list if addr and addr in str(d.get("QDDD", ""))), None)
         if not target:
@@ -658,11 +696,10 @@ def submit_direct(dp: ChromiumPage, lng: str, lat: str, addr: str,
             dist = approx_distance_m(lng, lat, target.get("JDZB", 0), target.get("WDZB", 0))
             yxfw = float(target.get("YXFW", 150))
             if dist > yxfw:
-                return False, (f"固定坐标 ({lng}, {lat}) 距所有点位都超过 {yxfw}m，"
-                               f"最近的是「{target.get('QDDD')}」约 {dist:.0f}m")
+                return False, f"固定坐标距所有点位都超过 {yxfw}m（最近约 {dist:.0f}m）"
 
     if not target:
-        return False, f"未能在 DD_LIST 中匹配到点位（addr={addr!r}, 坐标=({lng}, {lat})）"
+        return False, "未能在 DD_LIST 中匹配到点位"
 
     dddm_val = str(target.get("DDDM"))
     param = {
@@ -671,8 +708,7 @@ def submit_direct(dp: ChromiumPage, lng: str, lat: str, addr: str,
         "JDZB": str(lng),
         "WDZB": str(lat),
     }
-    print(f"提交参数：DDDM={dddm_val[:12]}…（{target.get('QDDD')}）  "
-          f"QDDZ={addr}  JDZB={lng}  WDZB={lat}")
+    print(f"提交参数：DDDM={_mask_id(dddm_val)}  QDDZ/经纬度已隐藏")
 
     script = SUBMIT_KQ_JS_TEMPLATE % json.dumps(param, ensure_ascii=False)
     try:
@@ -682,24 +718,24 @@ def submit_direct(dp: ChromiumPage, lng: str, lat: str, addr: str,
     if not isinstance(res, dict):
         return False, "提交请求未返回数据（可能被瑞数拦截）"
     if res.get("status") != 200:
-        return False, f"提交失败 HTTP {res.get('status')}: {str(res.get('text', ''))[:200]}"
+        return False, f"提交失败 HTTP {res.get('status')}"
     try:
         body = json.loads(res["text"])
     except ValueError:
-        return False, f"提交响应非 JSON: {str(res.get('text', ''))[:200]}"
+        return False, "提交响应非 JSON（可能被瑞数拦截）"
     if body.get("code") != "0":
-        return False, f"提交被拒: {body.get('msg') or body}"
+        return False, f"提交被拒: {body.get('msg') or '未知错误'}"
 
     for _ in range(10):
         time.sleep(1)
         after = call_get_kq(dp)
         if str((after.get("QD_INFO") or {}).get("HAS_QD")) == "1":
             return True, "已回查确认：HAS_QD=1（已签到）"
-    return False, f"提交返回成功但回查 HAS_QD 仍非 1（原始响应：{body}）"
+    return False, "提交返回成功但回查 HAS_QD 仍非 1"
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="新版 ehallxgdt 今日签到（直接构造提交版）")
+    ap = argparse.ArgumentParser(description="新版 ehallxgdt 今日签到（脱敏版）")
     ap.add_argument("--dry-run", action="store_true", help="只读查询，不提交签到")
     ap.add_argument("--submit", action="store_true",
                     help="兼容旧参数：现在默认就会提交，无需再传")
@@ -715,13 +751,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--background", action="store_true",
                     help="后台运行：有头模式把窗口移出屏幕")
     ap.add_argument("--headless", action="store_true",
-                    help="无头模式（GitHub Actions 等无 GUI 环境用；瑞数拦截概率更高）")
+                    help="无头模式（GitHub Actions 等无 GUI 环境用）")
     ap.add_argument("--attempts", type=int, default=5, help="验证码提交最多重试次数")
     ap.add_argument("--settle", type=float, default=1.0, help="瑞数脚本就绪等待秒数，默认 1.0")
-    ap.add_argument("--out", default="", help="把状态 JSON 保存到指定文件")
-    ap.add_argument("--lng", default=FIXED_LNG, help=f"提交经度，默认 {FIXED_LNG}")
-    ap.add_argument("--lat", default=FIXED_LAT, help=f"提交纬度，默认 {FIXED_LAT}")
-    ap.add_argument("--addr", default=FIXED_ADDR, help=f"提交地址，默认 {FIXED_ADDR}")
+    ap.add_argument("--out", default="", help="把脱敏后的状态 JSON 保存到指定文件")
+    ap.add_argument("--lng", default="", help="提交经度（优先读环境变量 SWU_LNG）")
+    ap.add_argument("--lat", default="", help="提交纬度（优先读环境变量 SWU_LAT）")
+    ap.add_argument("--addr", default="", help="提交地址（优先读环境变量 SWU_ADDR）")
     ap.add_argument("--dddm", default="", help="直接指定点位编号（默认按 addr/坐标匹配 DD_LIST）")
     args = ap.parse_args(argv)
 
@@ -729,6 +765,9 @@ def main(argv: list[str] | None = None) -> int:
     profile.mkdir(parents=True, exist_ok=True)
     username = (args.username or os.environ.get("SWU_USERNAME") or "").strip()
     password = (args.password or os.environ.get("SWU_PASSWORD") or "").strip()
+    lng = (args.lng or os.environ.get("SWU_LNG") or "").strip()
+    lat = (args.lat or os.environ.get("SWU_LAT") or "").strip()
+    addr = (args.addr or os.environ.get("SWU_ADDR") or "").strip()
 
     dp = open_page(profile, args.background, args.headless)
     try:
@@ -748,7 +787,6 @@ def main(argv: list[str] | None = None) -> int:
             )
             if not ok or new_dp is None:
                 print(f"RESULT=自动登录未完成：{msg}")
-                print("请设置 SWU_USERNAME / SWU_PASSWORD 后重试")
                 return 3
             dp = new_dp
             print("登录结果：", msg)
@@ -761,10 +799,13 @@ def main(argv: list[str] | None = None) -> int:
             wait_page_dom(dp, expect_in_time=in_time)
             state = wait_location_settled(dp)
             print_status(data, state)
-            result = {"time": datetime.now().isoformat(timespec="seconds"),
-                      "data": data, "page": state,
-                      "fixed_submit": {"lng": args.lng, "lat": args.lat,
-                                       "addr": args.addr, "dddm": args.dddm}}
+            safe = sanitize_result(data, state)
+            result = {
+                "time": datetime.now().isoformat(timespec="seconds"),
+                "data": safe["data"],
+                "page": safe["page"],
+                "fixed_submit_configured": bool(lng and lat and addr),
+            }
             if args.out:
                 Path(args.out).write_text(
                     json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8"
@@ -793,12 +834,16 @@ def main(argv: list[str] | None = None) -> int:
             print("RESULT=不在打卡时段，已拒绝提交")
             return 2
 
-        ok, msg = submit_direct(dp, args.lng, args.lat, args.addr, args.dddm)
+        ok, msg = submit_direct(dp, lng, lat, addr, args.dddm)
         after = call_get_kq(dp)
-        final = {"time": datetime.now().isoformat(timespec="seconds"),
-                 "submit_ok": ok, "submit_msg": msg, "after": after,
-                 "fixed_submit": {"lng": args.lng, "lat": args.lat,
-                                  "addr": args.addr, "dddm": args.dddm}}
+        safe_after = _mask_sensitive(after)
+        final = {
+            "time": datetime.now().isoformat(timespec="seconds"),
+            "submit_ok": ok,
+            "submit_msg": msg,
+            "after": safe_after,
+            "fixed_submit_configured": bool(lng and lat and addr),
+        }
         if args.out:
             Path(args.out).write_text(
                 json.dumps(final, ensure_ascii=False, indent=2), encoding="utf-8"
