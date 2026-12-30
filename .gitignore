@@ -1,4 +1,4 @@
-# 浏览器用户数据目录（CAS 会话 Cookie 在里面，绝不能提交）
+# 浏览器用户数据目录（含 CAS 会话 Cookie，绝不能提交）
 .browser_profile_dp/
 swu_profile/
 /tmp/swu_profile/
@@ -10,14 +10,17 @@ state.json
 # Python
 __pycache__/
 *.py[cod]
+*.egg-info/
 .venv/
 venv/
 .pytest_cache/
 
-# 编辑器
+# 编辑器 / 系统
 .idea/
 .vscode/
 *.swp
+.DS_Store
+Thumbs.db
 
 # 本地临时文件
 *.log
