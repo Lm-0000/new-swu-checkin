@@ -24,7 +24,7 @@ concurrency:
 
 jobs:
   checkin:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     timeout-minutes: 20
 
     steps:
@@ -36,9 +36,10 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: 安装兼容版 Chrome（135，规避 136+ CDP 空白页问题）
+      - name: 安装兼容版 Chrome（优先 135）
         id: setup-chrome
         uses: browser-actions/setup-chrome@v1
+        continue-on-error: true
         with:
           chrome-version: '135.0.7049.84'
 
@@ -53,9 +54,23 @@ jobs:
           pip install -r requirements.txt
 
       - name: 确认 Chrome 与 xvfb
+        id: check-chrome
         run: |
-          echo "Chrome path: ${{ steps.setup-chrome.outputs.chrome-path }}"
-          "${{ steps.setup-chrome.outputs.chrome-path }}" --version
+          CHROME_PATH="${{ steps.setup-chrome.outputs.chrome-path }}"
+          if [ -n "$CHROME_PATH" ] && [ -x "$CHROME_PATH" ]; then
+            echo "使用 setup-chrome: $CHROME_PATH"
+            echo "chrome_path=$CHROME_PATH" >> "$GITHUB_OUTPUT"
+          else
+            echo "setup-chrome 未生效，使用系统 Chrome"
+            if ! command -v google-chrome; then
+              sudo apt-get update
+              sudo apt-get install -y google-chrome-stable
+            fi
+            CHROME_PATH="$(command -v google-chrome)"
+            echo "使用系统 Chrome: $CHROME_PATH"
+            echo "chrome_path=$CHROME_PATH" >> "$GITHUB_OUTPUT"
+          fi
+          "$CHROME_PATH" --version
           command -v xvfb-run
 
       - name: 诊断环境变量
@@ -74,7 +89,7 @@ jobs:
 
       - name: 运行打卡
         env:
-          SWU_CHROME_PATH: ${{ steps.setup-chrome.outputs.chrome-path }}
+          SWU_CHROME_PATH: ${{ steps.check-chrome.outputs.chrome_path }}
           SWU_USERNAME: ${{ secrets.SWU_USERNAME }}
           SWU_PASSWORD: ${{ secrets.SWU_PASSWORD }}
           SWU_LNG: ${{ secrets.SWU_LNG }}
@@ -97,6 +112,7 @@ jobs:
             ARGS="$ARGS --dry-run"
           fi
 
+          echo "Chrome: $SWU_CHROME_PATH"
           echo "运行: xvfb-run python swu_auto_checkin.py $ARGS"
           set +e
           xvfb-run -a --server-args="-screen 0 1920x1080x24" \
