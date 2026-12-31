@@ -219,15 +219,15 @@ def build_options(profile_dir: Path, background: bool = False,
                   headless: bool = False) -> ChromiumOptions:
     ensure_location_permission(profile_dir)
     co = ChromiumOptions()
+
     chrome = find_chrome_path()
     if chrome:
         co.set_browser_path(chrome)
 
-    # 自动端口：规避 Chrome 136+ / 多实例 CDP 端口冲突导致的空白页
-    try:
-        co.auto_port()
-    except Exception:
-        pass
+    # 关键修复：不使用 auto_port()，显式指定本地调试端口与地址，
+    # 避免 DrissionPage 在部分环境下 address 为空导致 split(':') 报错。
+    co.set_local_port(9222)
+    co.set_address("127.0.0.1:9222")
 
     for arg in BROWSER_ARGS:
         co.set_argument(arg)
@@ -542,7 +542,6 @@ def submit_login(dp: ChromiumPage, username: str, password: str,
         else:
             dp.run_js("butOnClick && butOnClick();")
 
-        # 提交后等待 OAuth2 / CAS / 应用跳转
         deadline = time.time() + 40.0
         oauth_retries = 0
         while time.time() < deadline:
@@ -550,10 +549,9 @@ def submit_login(dp: ChromiumPage, username: str, password: str,
                 return True, f"第 {attempt} 次提交成功（验证码 {code}）"
 
             cur_url = str(dp.url or "")
-            # 卡在 IDM OAuth2 授权页 / 空白页：已有会话 Cookie 时重新访问入口触发 SSO
             if "idm.swu.edu.cn" in cur_url or "oauth2/authorize" in cur_url:
                 oauth_retries += 1
-                if oauth_retries in (10, 22):  # 约 4s / 9s 各尝试一次
+                if oauth_retries in (10, 22):
                     print(f"[提示] 停留在 IDM/OAuth2，尝试重新访问应用入口（第 {oauth_retries // 10} 次）")
                     try:
                         dp.get(TARGET)
@@ -642,16 +640,18 @@ def login_session(username: str, password: str, *,
                   headless: bool = False
                   ) -> tuple[ChromiumPage | None, bool, str]:
     profile.mkdir(parents=True, exist_ok=True)
-    dp = ChromiumPage(build_options(profile, background, headless))
+    dp = None
     try:
+        dp = ChromiumPage(build_options(profile, background, headless))
         ok, msg = _run_login(dp, username, password, max_captcha_attempts, settle_seconds)
-    except DrissionError as exc:
+    except Exception as exc:
         ok, msg = False, f"浏览器登录过程异常：{exc}"
     if not ok:
-        try:
-            dp.quit()
-        except DrissionError:
-            pass
+        if dp is not None:
+            try:
+                dp.quit()
+            except Exception:
+                pass
         return None, False, msg
     return dp, True, msg
 
@@ -838,8 +838,14 @@ def main(argv: list[str] | None = None) -> int:
     lat = (args.lat or os.environ.get("SWU_LAT") or "").strip()
     addr = (args.addr or os.environ.get("SWU_ADDR") or "").strip()
 
-    dp = open_page(profile, args.background, args.headless)
+    dp = None
     try:
+        try:
+            dp = open_page(profile, args.background, args.headless)
+        except Exception as exc:
+            print(f"打开页面失败：{exc}")
+            return 1
+
         if not wait_app_ready(dp):
             print(f"登录态失效：当前停留在 {_mask_url(str(dp.url or ''))[:120]}")
             if args.manual:
@@ -847,8 +853,11 @@ def main(argv: list[str] | None = None) -> int:
                 return 3
             try:
                 dp.quit()
-            except DrissionError:
+            except Exception:
                 pass
+            dp = None
+            time.sleep(1.5)
+
             new_dp, ok, msg = auto_login(
                 profile, args.background, username, password,
                 max_captcha_attempts=args.attempts, settle_seconds=args.settle,
@@ -924,10 +933,11 @@ def main(argv: list[str] | None = None) -> int:
         print_status(after, page_state(dp))
         return 1
     finally:
-        try:
-            dp.quit()
-        except DrissionError:
-            pass
+        if dp is not None:
+            try:
+                dp.quit()
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":
