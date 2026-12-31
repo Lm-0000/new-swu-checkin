@@ -1,2 +1,2 @@
-DrissionPage>=4.0.0
+DrissionPage>=4.1.0
 ddddocr>=1.5.0
