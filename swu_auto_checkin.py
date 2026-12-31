@@ -2,12 +2,12 @@
 # -*- coding: utf-8 -*-
 """
 西南大学新版「今日签到」定位打卡（ehallxgdt.swu.edu.cn/xsfwdt/sys/swmcqdkappswu）
-单文件整合版：自动登录 + 查询 + 直接提交 + 回查；支持无头模式。
+单文件整合版：自动登录 + 查询 + 直接提交 + 回查；支持无头模式与 xvfb 伪有头。
 
 提交位置不再硬编码，必须由以下任一方式提供：
     - 环境变量：SWU_LNG / SWU_LAT / SWU_ADDR
     - 命令行参数：--lng / --lat / --addr
-日志与导出的 state.json 均对地址、经纬度、点位名称做脱敏处理。
+日志与导出的 state.json 均对地址、经纬度、点位名称、ticket 做脱敏处理。
 """
 
 from __future__ import annotations
@@ -18,6 +18,7 @@ import json
 import logging
 import math
 import os
+import re
 import shutil
 import sys
 import time
@@ -132,6 +133,56 @@ PAGE_STATE_JS = """(() => {
 _ocr_engine = None
 _ocr_beta_engine = None
 
+
+# ---------------------------------------------------------------------------
+# 脱敏工具
+# ---------------------------------------------------------------------------
+
+def _mask_url(url: str) -> str:
+    """隐藏一次性 ticket / code 参数，避免写入日志。"""
+    u = re.sub(r'(ticket=)[^&]+', r'\1***', str(url or ""))
+    u = re.sub(r'(code=)[^&]+', r'\1***', u)
+    return u[:240]
+
+
+def _mask_id(value: str) -> str:
+    s = str(value or "")
+    if len(s) <= 4:
+        return "***"
+    return s[:4] + "***"
+
+
+def _mask_sensitive(obj):
+    """对 data/page 中的地址、坐标、点位名、URL 做脱敏。"""
+    if isinstance(obj, dict):
+        out = {}
+        for k, v in obj.items():
+            if k in ("QDDD", "QDDZ", "curAddress", "text"):
+                out[k] = "<已隐藏>"
+            elif k in ("JDZB", "WDZB", "curLng", "curLat"):
+                out[k] = "<已隐藏>"
+            elif k == "DDDM":
+                out[k] = _mask_id(v)
+            elif k == "url":
+                out[k] = _mask_url(str(v or ""))
+            else:
+                out[k] = _mask_sensitive(v)
+        return out
+    if isinstance(obj, list):
+        return [_mask_sensitive(x) for x in obj]
+    return obj
+
+
+def sanitize_result(data: dict, state: dict) -> dict:
+    return {
+        "data": _mask_sensitive(data),
+        "page": _mask_sensitive(state),
+    }
+
+
+# ---------------------------------------------------------------------------
+# 浏览器与页面基础工具
+# ---------------------------------------------------------------------------
 
 def find_chrome_path() -> str:
     env_path = (os.environ.get("SWU_CHROME_PATH") or "").strip()
@@ -269,6 +320,10 @@ def approx_distance_m(lng1, lat1, lng2, lat2) -> float:
     a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
     return 2 * r * math.asin(min(1.0, math.sqrt(a)))
 
+
+# ---------------------------------------------------------------------------
+# 自动登录：DrissionPage + ddddocr 双模型验证码
+# ---------------------------------------------------------------------------
 
 def _require_ocr():
     global _ocr_engine
@@ -479,11 +534,12 @@ def submit_login(dp: ChromiumPage, username: str, password: str,
         else:
             dp.run_js("butOnClick && butOnClick();")
 
-        deadline = time.time() + 15.0
+        # 提交后等待跳转，海外/慢网络放宽到 30 秒
+        deadline = time.time() + 30.0
         while time.time() < deadline:
             if is_checkin_ready(dp):
                 return True, f"第 {attempt} 次提交成功（验证码 {code}）"
-            time.sleep(0.3)
+            time.sleep(0.4)
 
         body = page_text(dp)
         hint = _login_page_hint(body)
@@ -494,9 +550,29 @@ def submit_login(dp: ChromiumPage, username: str, password: str,
             print(f"[提示] {last_error}，在当前页面换图重试")
             _refresh_idm_captcha(dp)
             continue
-        last_error = f"第 {attempt} 次提交未进入打卡页：{hint or (body[:100] or '页面空白')}"
+
+        cur_url = _mask_url(str(dp.url or ""))
+        try:
+            title = str(dp.title or "")
+        except Exception:
+            title = ""
+        snippet = body[:100].strip() if body else "页面空白"
+        last_error = (
+            f"第 {attempt} 次提交未进入打卡页：{hint or snippet}"
+            f"（url={cur_url}, title={title!r}, body_len={len(body)}）"
+        )
         print(f"[提示] {last_error}")
+
         if not dp.ele("#loginName", timeout=1):
+            time.sleep(3.0)
+            if is_checkin_ready(dp):
+                return True, f"第 {attempt} 次提交成功（延迟跳转，验证码 {code}）"
+            try:
+                shot_path = ROOT / "login_fail.png"
+                dp.get_screenshot(path=str(shot_path), full_page=False)
+                print(f"[诊断] 已保存失败截图：{shot_path.name}")
+            except Exception:
+                pass
             break
         need_refill = True
     return False, last_error
@@ -532,7 +608,7 @@ def _run_login(dp: ChromiumPage, username: str, password: str,
     ok, msg = submit_login(dp, username, password, max_captcha_attempts)
     if ok:
         elapsed = time.monotonic() - t0
-        print(f"登录成功，耗时 {elapsed:.1f}s，页面：{dp.url[:140]}")
+        print(f"登录成功，耗时 {elapsed:.1f}s，页面：{_mask_url(dp.url)[:140]}")
     return ok, msg
 
 
@@ -588,6 +664,10 @@ def auto_login(profile: Path, background: bool, username: str, password: str,
     )
 
 
+# ---------------------------------------------------------------------------
+# 查询与直接提交
+# ---------------------------------------------------------------------------
+
 def call_get_kq(dp: ChromiumPage) -> dict:
     try:
         res = dp.run_js(GET_KQ_JS, as_expr=True)
@@ -596,11 +676,11 @@ def call_get_kq(dp: ChromiumPage) -> dict:
     if not isinstance(res, dict):
         return {"error": "页面请求未返回数据（可能被瑞数拦截）"}
     if res.get("status") != 200:
-        return {"error": f"HTTP {res.get('status')}", "raw": str(res.get("text", ""))[:300]}
+        return {"error": f"HTTP {res.get('status')}"}
     try:
         body = json.loads(res["text"])
     except ValueError:
-        return {"error": "响应不是 JSON（可能被瑞数拦截）", "raw": str(res["text"])[:300]}
+        return {"error": "响应不是 JSON（可能被瑞数拦截）"}
     if body.get("code") != "0":
         return {"error": body.get("msg") or "接口返回非成功", "raw": body}
     return body.get("data") or {}
@@ -614,41 +694,6 @@ def page_state(dp: ChromiumPage) -> dict:
     return res if isinstance(res, dict) else {"url": str(dp.url or ""), "title": "", "text": ""}
 
 
-# -------------------- 脱敏工具 --------------------
-
-def _mask_id(value: str) -> str:
-    s = str(value or "")
-    if len(s) <= 4:
-        return "***"
-    return s[:4] + "***"
-
-
-def _mask_sensitive(obj):
-    """对 data/page 中的地址、坐标、点位名做脱敏，避免写入日志或 state.json。"""
-    if isinstance(obj, dict):
-        out = {}
-        for k, v in obj.items():
-            if k in ("QDDD", "QDDZ", "curAddress", "text"):
-                out[k] = "<已隐藏>"
-            elif k in ("JDZB", "WDZB", "curLng", "curLat"):
-                out[k] = "<已隐藏>"
-            elif k == "DDDM":
-                out[k] = _mask_id(v)
-            else:
-                out[k] = _mask_sensitive(v)
-        return out
-    if isinstance(obj, list):
-        return [_mask_sensitive(x) for x in obj]
-    return obj
-
-
-def sanitize_result(data: dict, state: dict) -> dict:
-    return {
-        "data": _mask_sensitive(data),
-        "page": _mask_sensitive(state),
-    }
-
-
 def print_status(data: dict, state: dict) -> None:
     cfg = data.get("CONFIG_INFO") or {}
     qd = data.get("QD_INFO") or {}
@@ -658,7 +703,8 @@ def print_status(data: dict, state: dict) -> None:
     print(f"服务端窗口 : IN_TIME={cfg.get('IN_TIME')}  {cfg.get('DKKSSJ', '?')}-{cfg.get('DKJSSJ', '?')}"
           f"  延迟至 {cfg.get('YCDKJSSJ', '?')}  日期 {cfg.get('CZRQ', '?')}")
     print(f"今日签到   : HAS_QD={qd.get('HAS_QD')} ({'已签到' if str(qd.get('HAS_QD')) == '1' else '未签到'})")
-    print(f"打卡地点   : 共 {len(dd_list)} 个点位（名称/坐标已隐藏，范围 {dd_list[0].get('YXFW', '?') if dd_list else '?'}m）")
+    print(f"打卡地点   : 共 {len(dd_list)} 个点位（名称/坐标已隐藏，范围 "
+          f"{dd_list[0].get('YXFW', '?') if dd_list else '?'}m）")
     cur_lng, cur_lat = state.get("curLng"), state.get("curLat")
     if cur_lng and cur_lat:
         print("页面定位   : 已获取（经纬度与地址已隐藏）")
@@ -772,7 +818,7 @@ def main(argv: list[str] | None = None) -> int:
     dp = open_page(profile, args.background, args.headless)
     try:
         if not wait_app_ready(dp):
-            print(f"登录态失效：当前停留在 {str(dp.url or '')[:120]}")
+            print(f"登录态失效：当前停留在 {_mask_url(str(dp.url or ''))[:120]}")
             if args.manual:
                 print("RESULT=--manual 模式未自动登录，请先完成浏览器登录")
                 return 3
