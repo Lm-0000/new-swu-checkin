@@ -25,7 +25,7 @@ concurrency:
 jobs:
   checkin:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
 
     steps:
       - name: 检出仓库
@@ -35,6 +35,12 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+
+      - name: 安装兼容版 Chrome（135，规避 136+ CDP 空白页问题）
+        id: setup-chrome
+        uses: browser-actions/setup-chrome@v1
+        with:
+          chrome-version: '135.0.7049.84'
 
       - name: 安装系统依赖
         run: |
@@ -46,12 +52,11 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: 确认 Chrome
+      - name: 确认 Chrome 与 xvfb
         run: |
-          if ! command -v google-chrome; then
-            sudo apt-get install -y google-chrome-stable
-          fi
-          google-chrome --version
+          echo "Chrome path: ${{ steps.setup-chrome.outputs.chrome-path }}"
+          "${{ steps.setup-chrome.outputs.chrome-path }}" --version
+          command -v xvfb-run
 
       - name: 诊断环境变量
         env:
@@ -69,6 +74,7 @@ jobs:
 
       - name: 运行打卡
         env:
+          SWU_CHROME_PATH: ${{ steps.setup-chrome.outputs.chrome-path }}
           SWU_USERNAME: ${{ secrets.SWU_USERNAME }}
           SWU_PASSWORD: ${{ secrets.SWU_PASSWORD }}
           SWU_LNG: ${{ secrets.SWU_LNG }}
@@ -77,6 +83,8 @@ jobs:
           DRY_RUN: ${{ inputs.dry_run }}
           DDDM: ${{ inputs.dddm }}
         run: |
+          echo "::add-mask::$SWU_USERNAME"
+          echo "::add-mask::$SWU_PASSWORD"
           echo "::add-mask::$SWU_LNG"
           echo "::add-mask::$SWU_LAT"
           echo "::add-mask::$SWU_ADDR"
@@ -91,7 +99,7 @@ jobs:
 
           echo "运行: xvfb-run python swu_auto_checkin.py $ARGS"
           set +e
-          xvfb-run -a --server-args="-screen 0 1280x900x24" \
+          xvfb-run -a --server-args="-screen 0 1920x1080x24" \
             python swu_auto_checkin.py $ARGS
           EXIT_CODE=$?
           set -e
