@@ -2,12 +2,11 @@
 # -*- coding: utf-8 -*-
 """
 西南大学新版「今日签到」定位打卡（ehallxgdt.swu.edu.cn/xsfwdt/sys/swmcqdkappswu）
-单文件整合版：自动登录 + 查询 + 直接提交 + 回查；支持无头模式与 xvfb 伪有头。
+单文件整合版：自动登录 + 查询 + 直接提交 + 回查；支持 xvfb 伪有头 / 无头模式。
 
-提交位置不再硬编码，必须由以下任一方式提供：
-    - 环境变量：SWU_LNG / SWU_LAT / SWU_ADDR
-    - 命令行参数：--lng / --lat / --addr
-日志与导出的 state.json 均对地址、经纬度、点位名称、ticket 做脱敏处理。
+固定提交位置从环境变量或命令行读取：
+    SWU_LNG / SWU_LAT / SWU_ADDR
+日志、state.json 对地址、经纬度、点位名称、ticket 做脱敏处理。
 """
 
 from __future__ import annotations
@@ -37,7 +36,7 @@ TARGET_URL = TARGET
 DEFAULT_PROFILE = ".browser_profile_dp"
 DEFAULT_PROFILE_PATH = ROOT / DEFAULT_PROFILE
 
-# 不再硬编码任何地址/坐标；由环境变量或命令行提供
+# 不硬编码地址/坐标，必须由环境变量或命令行提供
 DEFAULT_LNG = ""
 DEFAULT_LAT = ""
 DEFAULT_ADDR = ""
@@ -47,12 +46,13 @@ BROWSER_ARGS = (
     "--disable-dev-shm-usage",
     "--disable-gpu",
     "--disable-blink-features=AutomationControlled",
-    "--window-size=1280,900",
     "--disable-cache",
+    "--window-size=1920,1080",
+    "--disable-features=IsolateOrigins,site-per-process",
 )
 HEADLESS_UA = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    "(KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36"
 )
 CHROME_CANDIDATES = (
     "/opt/google/chrome/chrome",
@@ -139,7 +139,6 @@ _ocr_beta_engine = None
 # ---------------------------------------------------------------------------
 
 def _mask_url(url: str) -> str:
-    """隐藏一次性 ticket / code 参数，避免写入日志。"""
     u = re.sub(r'(ticket=)[^&]+', r'\1***', str(url or ""))
     u = re.sub(r'(code=)[^&]+', r'\1***', u)
     return u[:240]
@@ -153,11 +152,10 @@ def _mask_id(value: str) -> str:
 
 
 def _mask_sensitive(obj):
-    """对 data/page 中的地址、坐标、点位名、URL 做脱敏。"""
     if isinstance(obj, dict):
         out = {}
         for k, v in obj.items():
-            if k in ("QDDD", "QDDZ", "curAddress", "text"):
+            if k in ("QDDD", "QDDZ", "curAddress", "text", "raw"):
                 out[k] = "<已隐藏>"
             elif k in ("JDZB", "WDZB", "curLng", "curLat"):
                 out[k] = "<已隐藏>"
@@ -224,8 +222,16 @@ def build_options(profile_dir: Path, background: bool = False,
     chrome = find_chrome_path()
     if chrome:
         co.set_browser_path(chrome)
+
+    # 自动端口：规避 Chrome 136+ / 多实例 CDP 端口冲突导致的空白页
+    try:
+        co.auto_port()
+    except Exception:
+        pass
+
     for arg in BROWSER_ARGS:
         co.set_argument(arg)
+
     if headless:
         co.set_argument("--headless=new")
         co.set_argument("--disable-software-rasterizer")
@@ -233,7 +239,9 @@ def build_options(profile_dir: Path, background: bool = False,
         co.set_argument(f"--user-agent={HEADLESS_UA}")
     elif background:
         co.set_argument("--window-position=-32000,-32000")
-    co.set_user_data_path(str(profile_dir))
+
+    profile_dir.mkdir(parents=True, exist_ok=True)
+    co.set_user_data_path(str(profile_dir.resolve()))
     return co
 
 
@@ -534,11 +542,23 @@ def submit_login(dp: ChromiumPage, username: str, password: str,
         else:
             dp.run_js("butOnClick && butOnClick();")
 
-        # 提交后等待跳转，海外/慢网络放宽到 30 秒
-        deadline = time.time() + 30.0
+        # 提交后等待 OAuth2 / CAS / 应用跳转
+        deadline = time.time() + 40.0
+        oauth_retries = 0
         while time.time() < deadline:
             if is_checkin_ready(dp):
                 return True, f"第 {attempt} 次提交成功（验证码 {code}）"
+
+            cur_url = str(dp.url or "")
+            # 卡在 IDM OAuth2 授权页 / 空白页：已有会话 Cookie 时重新访问入口触发 SSO
+            if "idm.swu.edu.cn" in cur_url or "oauth2/authorize" in cur_url:
+                oauth_retries += 1
+                if oauth_retries in (10, 22):  # 约 4s / 9s 各尝试一次
+                    print(f"[提示] 停留在 IDM/OAuth2，尝试重新访问应用入口（第 {oauth_retries // 10} 次）")
+                    try:
+                        dp.get(TARGET)
+                    except DrissionError:
+                        pass
             time.sleep(0.4)
 
         body = page_text(dp)
@@ -557,9 +577,12 @@ def submit_login(dp: ChromiumPage, username: str, password: str,
         except Exception:
             title = ""
         snippet = body[:100].strip() if body else "页面空白"
+        extra = ""
+        if "oauth2/authorize" in str(dp.url):
+            extra = " [停留在 OAuth2 授权页]"
         last_error = (
             f"第 {attempt} 次提交未进入打卡页：{hint or snippet}"
-            f"（url={cur_url}, title={title!r}, body_len={len(body)}）"
+            f"（url={cur_url}, title={title!r}, body_len={len(body)}）{extra}"
         )
         print(f"[提示] {last_error}")
 
