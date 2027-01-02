@@ -28,8 +28,7 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlsplit
 
-# 双保险：某些 DrissionPage 4.1.x 版本内部直接调用 literal_eval 但漏了 import，
-# 这里往 builtins 注入，避免 NameError。4.0.5.6 不需要但无害。
+# 双保险：某些 DrissionPage 版本内部直接调用 literal_eval 但漏了 import
 if not hasattr(builtins, "literal_eval"):
     builtins.literal_eval = ast.literal_eval
 
@@ -520,8 +519,11 @@ def submit_login(dp: ChromiumPage, username: str, password: str,
             pass_ele = dp.ele("#password", timeout=8)
             if not user_ele or not pass_ele:
                 return False, "登录页缺少账号或密码输入框（可能被瑞数拦截）"
-            user_ele.clear().input(username)
-            pass_ele.clear().input(password)
+            # 修复：clear() 返回 None，不能链式 .input()
+            user_ele.clear()
+            user_ele.input(username)
+            pass_ele.clear()
+            pass_ele.input(password)
             need_refill = False
 
         code = _get_confident_captcha(dp)
