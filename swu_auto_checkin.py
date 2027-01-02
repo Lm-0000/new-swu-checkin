@@ -12,7 +12,9 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import base64
+import builtins
 import json
 import logging
 import math
@@ -21,9 +23,15 @@ import re
 import shutil
 import sys
 import time
+import traceback
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlsplit
+
+# 双保险：某些 DrissionPage 4.1.x 版本内部直接调用 literal_eval 但漏了 import，
+# 这里往 builtins 注入，避免 NameError。4.0.5.6 不需要但无害。
+if not hasattr(builtins, "literal_eval"):
+    builtins.literal_eval = ast.literal_eval
 
 from DrissionPage import ChromiumOptions, ChromiumPage
 from DrissionPage.errors import BaseError as DrissionError
@@ -224,8 +232,7 @@ def build_options(profile_dir: Path, background: bool = False,
     if chrome:
         co.set_browser_path(chrome)
 
-    # 只设置 local_port，让 DrissionPage 自动生成 127.0.0.1:9222，
-    # 不再调用 auto_port() 或 set_address()，避免 address.split(':') 解包失败。
+    # 固定调试端口，让 DrissionPage 自动生成 127.0.0.1:9222
     co.set_local_port(9222)
 
     for arg in BROWSER_ARGS:
@@ -645,6 +652,7 @@ def login_session(username: str, password: str, *,
         ok, msg = _run_login(dp, username, password, max_captcha_attempts, settle_seconds)
     except Exception as exc:
         ok, msg = False, f"浏览器登录过程异常：{exc}"
+        traceback.print_exc()
     if not ok:
         if dp is not None:
             try:
@@ -843,6 +851,7 @@ def main(argv: list[str] | None = None) -> int:
             dp = open_page(profile, args.background, args.headless)
         except Exception as exc:
             print(f"打开页面失败：{exc}")
+            traceback.print_exc()
             return 1
 
         if not wait_app_ready(dp):
