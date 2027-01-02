@@ -1,3 +1,4 @@
-DrissionRecord
 DrissionPage>=4.1.0
+DrissionRecord
+DrissionGet
 ddddocr>=1.5.0
