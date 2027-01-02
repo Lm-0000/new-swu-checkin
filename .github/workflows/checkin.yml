@@ -52,6 +52,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
+          pip show DrissionPage DrissionRecord ddddocr
 
       - name: 确认 Chrome 与 xvfb
         id: check-chrome
