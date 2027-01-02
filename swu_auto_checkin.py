@@ -224,10 +224,9 @@ def build_options(profile_dir: Path, background: bool = False,
     if chrome:
         co.set_browser_path(chrome)
 
-    # 关键修复：不使用 auto_port()，显式指定本地调试端口与地址，
-    # 避免 DrissionPage 在部分环境下 address 为空导致 split(':') 报错。
+    # 只设置 local_port，让 DrissionPage 自动生成 127.0.0.1:9222，
+    # 不再调用 auto_port() 或 set_address()，避免 address.split(':') 解包失败。
     co.set_local_port(9222)
-    co.set_address("127.0.0.1:9222")
 
     for arg in BROWSER_ARGS:
         co.set_argument(arg)
@@ -856,7 +855,7 @@ def main(argv: list[str] | None = None) -> int:
             except Exception:
                 pass
             dp = None
-            time.sleep(1.5)
+            time.sleep(2.0)
 
             new_dp, ok, msg = auto_login(
                 profile, args.background, username, password,
